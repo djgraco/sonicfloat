@@ -281,12 +281,14 @@ int sonicGetQuality(sonicStream stream);
 void sonicSetQuality(sonicStream stream, int quality);
 /* Resampler selection is independent of the pitch-period search quality.
    The original kernel is the default. HANN uses a normalized adaptive
-   low-pass FIR with a larger support and centered timing. Selection is
+   low-pass FIR with a larger support and centered timing. HQ uses a wider
+   Kaiser-windowed sinc FIR with a sharper transition. Selection is
    allowed before writing, after reset or after a successful flush (even
    with finalized output still queued). Returns 0 on invalid mode, NULL,
    processing failure or a different selection within an active segment. */
 #define SONIC_RESAMPLER_LEGACY 0
 #define SONIC_RESAMPLER_HANN 1
+#define SONIC_RESAMPLER_HQ 2
 int sonicGetResamplerMode(sonicStream stream);
 int sonicSetResamplerMode(sonicStream stream, int mode);
 /* Get the sample rate of the stream. */

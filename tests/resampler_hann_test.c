@@ -83,7 +83,7 @@ static void api_and_stream(void) {
   sonicStream s=sonicCreateStream(48000,1);
   sonicSample x=(sonicSample).25, out[2];
   int i;
-  assert(s && !sonicSetResamplerMode(s,-1) && !sonicSetResamplerMode(s,2));
+  assert(s && !sonicSetResamplerMode(s,-1) && !sonicSetResamplerMode(s,3));
   assert(!sonicSetResamplerMode(NULL,SONIC_RESAMPLER_HANN));
   assert(sonicSetResamplerMode(s,SONIC_RESAMPLER_HANN));
   /* Unity is a true immediate, bit-identical bypass. */

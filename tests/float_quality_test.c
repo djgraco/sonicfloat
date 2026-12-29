@@ -88,7 +88,7 @@ int main(void) {
     for (q = 0; q <= 1; ++q)
       for (c = 0; c < sizeof(cases)/sizeof(cases[0]); ++c)
         for (mode = 0; mode < 3; ++mode)
-          for (resampler = SONIC_RESAMPLER_LEGACY; resampler <= SONIC_RESAMPLER_HANN; ++resampler) {
+          for (resampler = SONIC_RESAMPLER_LEGACY; resampler <= SONIC_RESAMPLER_HQ; ++resampler) {
             run(sr,q,cases[c],mode,resampler);
             ++count;
           }

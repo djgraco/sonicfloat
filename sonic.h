@@ -171,7 +171,9 @@ typedef struct sonicStreamStruct* sonicStream;
 /* Counts and capacities in this API are frames, not individual scalar
    values. Each frame contains numChannels interleaved samples. The float and
    double functions have the same signatures in both library builds.
-   Unless documented otherwise, pass a live stream and valid sample buffers. */
+   Unless documented otherwise, pass a live stream and valid sample buffers.
+   Parameter setters clamp out-of-range values and ignore NaN, retaining the
+   previous setting. Setting the same rate or pitch does not restart phase. */
 
 /* Return the internal sample precision (32 or 64) of the linked library. */
 int sonicGetSampleBits(void);
@@ -183,7 +185,8 @@ sonicStream sonicCreateStream(int sampleRate, int numChannels);
 void sonicDestroyStream(sonicStream stream);
 /* Discard buffered audio and reset timing, pitch history and resampler phase,
    preserving the stream format, controls, user data and allocated buffers.
-   Use after seeking or a discontinuity; unlike flushing, creates no output. */
+   Use after seeking, a discontinuity or a processing failure; unlike flushing,
+   creates no output. */
 void sonicResetStream(sonicStream stream);
 /* Change sample rate and channel count together, discarding buffered audio.
    Values are clamped as in sonicCreateStream. Return 1 on success, or 0
@@ -197,15 +200,22 @@ void *sonicGetUserData(sonicStream stream);
 /* Write finite floating-point audio. Values outside [-1, 1] are allowed
    and are not clipped to PCM limits by the floating-point core. Return 0 on
    failure, otherwise 1. All write functions accept NULL for a zero-frame
-   block. Negative counts and NULL buffers with positive counts are rejected. */
+   block. Negative counts, unrepresentable counts and NULL buffers with
+   positive counts are rejected before accessing the input. If processing
+   fails (including an unrepresentable zero-length pitch-period overlap or
+   an allocation failure during DSP), no partially processed output is exposed;
+   earlier queued output remains readable. Reset or recreate the stream before
+   processing more audio after such a failure. The integer APIs below have
+   the same error contract. No silent adjustment of combined speed/pitch/rate
+   is performed to force an otherwise unrepresentable overlap. */
 int sonicWriteFloatToStream(sonicStream stream, const float* samples, int numSamples);
 /* Native with a 64-bit build; a 32-bit build converts to float on input. */
 int sonicWriteDoubleToStream(sonicStream stream, const double* samples, int numSamples);
 /* Use this to write 16-bit data to be speed up or down into the stream.
-   Return 0 if memory realloc failed, otherwise 1 */
+   Return 0 on failure as above, otherwise 1. */
 int sonicWriteShortToStream(sonicStream stream, const short* samples, int numSamples);
 /* Use this to write 8-bit unsigned data to be speed up or down into the stream.
-   Return 0 if memory realloc failed, otherwise 1 */
+   Return 0 on failure as above, otherwise 1. */
 int sonicWriteUnsignedCharToStream(sonicStream stream, const unsigned char* samples,
                                    int numSamples);
 /* Use this to read floating point data out of the stream.  Sometimes no data
@@ -225,7 +235,11 @@ int sonicReadUnsignedCharFromStream(sonicStream stream, unsigned char* samples,
                                     int maxSamples);
 /* Force the sonic stream to generate output using whatever data it currently
    has.  No extra delay will be added to the output, but flushing in the middle
-   of words could introduce distortion. */
+   of words could introduce distortion. Return 0 on failure or a NULL stream,
+   otherwise 1. A successful flush clears the resampler phase for the next
+   segment. After changing effective rate back to unity, pending resampler
+   samples are processed through the FIR path until flush/reset. Dynamic
+   parameter changes are not guaranteed to be sample-exact or click-free. */
 int sonicFlushStream(sonicStream stream);
 /* Return the number of samples in the output buffer */
 int sonicSamplesAvailable(sonicStream stream);

@@ -2,6 +2,7 @@
    Licensed under the Apache 2.0 license. */
 #include "sonic.h"
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -427,8 +428,129 @@ static void testOneShotApi(void) {
   free(ref);
 }
 
+/* Oversized interleaved counts must fail before reading even one sample. */
+static void testFrameBoundsAndControls(void) {
+  sonicStream s = sonicCreateStream(8000, 32);
+  float fin[32] = {0};
+  double din[32] = {0};
+  short sinput[32] = {0};
+  unsigned char uinput[32] = {0};
+  sonicSample out[32];
+  volatile double minusOne = -1.0;
+  float notANumber = (float)sqrt(minusOne);
+  assert(s != NULL);
+  assert(sonicWriteFloatToStream(s, fin, 1));
+  assert(!sonicWriteFloatToStream(s, fin, INT_MAX));
+  assert(!sonicWriteDoubleToStream(s, din, INT_MAX));
+  assert(!sonicWriteShortToStream(s, sinput, INT_MAX));
+  assert(!sonicWriteUnsignedCharToStream(s, uinput, INT_MAX));
+  assert(sonicSamplesAvailable(s) == 1);
+  assert(sonicReadNativeFromStream(s, out, 1) == 1);
+  sonicSetSpeed(s, 0.8f);
+  sonicSetPitch(s, 1.2f);
+  sonicSetRate(s, 1.1f);
+  sonicSetVolume(s, 2.0f);
+  sonicSetSpeed(s, notANumber);
+  sonicSetPitch(s, notANumber);
+  sonicSetRate(s, notANumber);
+  sonicSetVolume(s, notANumber);
+  assert(sonicGetSpeed(s) == 0.8f);
+  assert(sonicGetPitch(s) == 1.2f);
+  assert(sonicGetRate(s) == 1.1f);
+  assert(sonicGetVolume(s) == 2.0f);
+  assert(!sonicFlushStream(NULL));
+  sonicDestroyStream(s);
+}
+
+/* A zero-length pitch-period overlap cannot implement the requested ratio.
+   Reject rather than loop, pretend success or expose partially generated output. */
+static void testFailedProcessingRecovery(void) {
+  sonicStream s = sonicCreateStream(1000, 1);
+  sonicSample in[128], out[3];
+  int i;
+  assert(s != NULL);
+  for (i = 0; i < 128; ++i) in[i] = 0;
+  in[0] = 2.0;
+  assert(sonicWriteNativeToStream(s, in, 1));
+  sonicSetSpeed(s, 20.0f);
+  sonicSetPitch(s, 0.05f);
+  assert(!sonicWriteNativeToStream(s, in, 128));
+  assert(sonicSamplesAvailable(s) == 1);
+  assert(!sonicFlushStream(s));
+  sonicSetSpeed(s, 1.0f);
+  sonicSetPitch(s, 1.0f);
+  assert(!sonicWriteNativeToStream(s, in, 1));
+  assert(sonicReadNativeFromStream(s, out, 1) == 1 && out[0] == 2.0);
+  sonicResetStream(s);
+  assert(sonicWriteNativeToStream(s, in, 3));
+  assert(sonicFlushStream(s));
+  assert(sonicReadNativeFromStream(s, out, 3) == 3);
+  assert(memcmp(out, in, sizeof out) == 0);
+  sonicDestroyStream(s);
+}
+
+/* Changing pitch also changes the effective resampling ratio. Exercise
+   in-flight changes, including unity, and drain every queued output block. */
+static void testRateTransitions(void) {
+  static const float pitches[] = {0.6f, 1.5f, 1.0f, 0.9f, 2.0f, 0.5f, 1.0f};
+  sonicSample in[BLOCK], out[BLOCK];
+  sonicStream s = sonicCreateStream(RATE, 1);
+  int i, j, k, n, total = 0;
+  double expected = 0;
+  assert(s != NULL);
+  for (i = 0; i < BLOCK; ++i) in[i] = 1.75;
+  for (k = 0; k < 8; ++k) {
+    for (j = 0; j < (int)(sizeof pitches / sizeof pitches[0]); ++j) {
+      sonicSetPitch(s, pitches[j]);
+      sonicSetSpeed(s, pitches[j]);
+      assert(sonicWriteNativeToStream(s, in, BLOCK));
+      expected += BLOCK / (double)pitches[j];
+      while ((n = sonicReadNativeFromStream(s, out, BLOCK)) > 0) {
+        total += n;
+        for (i = 0; i < n; ++i) assert(out[i] == out[i] && fabs(out[i]) < 4.0);
+      }
+    }
+  }
+  assert(sonicFlushStream(s));
+  while ((n = sonicReadNativeFromStream(s, out, BLOCK)) > 0) total += n;
+  /* Phase restarts at changes; this is a stability/bounded-length test,
+     not a claim of gapless parameter automation or exact dynamic duration. */
+  assert(fabs(total - expected) < expected * 0.05);
+  assert(sonicFlushStream(s) && sonicSamplesAvailable(s) == 0);
+  sonicDestroyStream(s);
+}
+
+/* Repeatedly setting the same rate should not reset its fractional phase. */
+static void testRepeatedRateSetter(void) {
+  sonicSample in[BLOCK], a[BLOCK * 10], b[BLOCK * 10];
+  sonicStream s = sonicCreateStream(RATE, 1);
+  sonicStream t = sonicCreateStream(RATE, 1);
+  int i, j, n;
+  assert(s && t);
+  sonicSetRate(s, 1.23f);
+  sonicSetRate(t, 1.23f);
+  for (i = 0; i < 8; ++i) {
+    for (j = 0; j < BLOCK; ++j) in[j] = (sonicSample)sin((i * BLOCK + j) * 0.1);
+    sonicSetRate(t, 1.23f);
+    assert(sonicWriteNativeToStream(s, in, BLOCK));
+    assert(sonicWriteNativeToStream(t, in, BLOCK));
+  }
+  assert(sonicFlushStream(s) && sonicFlushStream(t));
+  n = sonicSamplesAvailable(s);
+  assert(n == sonicSamplesAvailable(t) && n > 0 && n < BLOCK * 10);
+  assert(sonicReadNativeFromStream(s, a, n) == n);
+  assert(sonicReadNativeFromStream(t, b, n) == n);
+  assert(memcmp(a, b, (size_t)n * sizeof *a) == 0);
+  sonicDestroyStream(s);
+  sonicDestroyStream(t);
+}
+
 int main(void) {
   int q;
+  testFrameBoundsAndControls();
+  testFailedProcessingRecovery();
+  testRateTransitions();
+  testRepeatedRateSetter();
   testPassthrough();
   testPcm();
   testVolume();

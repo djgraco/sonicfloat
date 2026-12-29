@@ -1,3 +1,36 @@
+SonicFloat (floating-point C core, development branch)
+------------------------------------------------------
+This fork preserves Sonic's pitch-period and overlap-add algorithms while
+using floating-point audio buffers (32-bit float or 64-bit double).
+The original Sonic project and its Apache 2.0 license are retained below.
+
+Build the C library with `make SAMPLE_BITS=32` (default) or
+`make SAMPLE_BITS=64`. Clean before switching: `make clean`.
+For embedding sonic.c directly, define SONIC_SAMPLE_BITS=32 or 64 at build
+time. Compile all library source files with the same precision setting.
+The float and double stream API signatures are independent of this setting:
+- sonicWriteFloatToStream / sonicReadFloatFromStream: native in 32-bit mode.
+- sonicWriteDoubleToStream / sonicReadDoubleFromStream: native in 64-bit mode.
+The non-native float/double API converts only at the API boundary. Floating-
+point samples use nominal full scale +/-1; finite values outside that range
+are allowed and are not clipped to PCM limits by the core. The legacy signed
+16-bit and unsigned 8-bit APIs remain available, normalize on input, and
+round and saturate on integer output. There is no PCM conversion when using
+floating-point input and output. Speed, pitch and rate controls retain their
+original float parameter types; sample counts are still frames.
+
+At this stage the resampler uses the original quantized sinc coefficient
+table and phase calculation, but multiplies and accumulates floating-point
+samples without PCM clipping. The coefficient upgrade is a later stage.
+The Java, lite and experimental implementations have not been ported.
+Static-buffer builds (SONIC_NO_MALLOC) require more memory for wider samples;
+the default arena size is scaled accordingly. Set MAX_MEMORY when necessary
+for a particular sample rate, channel count and buffering pattern.
+Run `make test` for the upstream tests and `make test-float` for the float32
+and float64 core regression tests. This branch is not a finished release.
+
+Original Sonic README
+---------------------
 Sonic is a simple algorithm for speeding up or slowing down speech.  However,
 it's optimized for speed ups of over 2X, unlike previous algorithms for changing
 speech rate.  The Sonic library is a very simple ANSI C library that is designed

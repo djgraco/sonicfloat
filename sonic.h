@@ -7,6 +7,7 @@
    This file is part of the Sonic Library.
 
    This file is licensed under the Apache 2.0 license.
+   Modified for SonicFloat: selectable floating-point sample processing.
 */
 
 /*
@@ -54,6 +55,20 @@ similar to high speed factors is used.
    sound quality slightly, at the expense of lots of floating point math. */
 /* #define SONIC_USE_SIN */
 
+/* Build-time internal sample precision; define consistently when compiling
+   the library sources. The public float/double stream signatures do not
+   depend on this setting. */
+#ifndef SONIC_SAMPLE_BITS
+#define SONIC_SAMPLE_BITS 32
+#endif
+#if SONIC_SAMPLE_BITS == 32
+typedef float sonicSample;
+#elif SONIC_SAMPLE_BITS == 64
+typedef double sonicSample;
+#else
+#error SONIC_SAMPLE_BITS must be 32 or 64
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -75,9 +90,11 @@ extern "C" {
 #define sonicCreateStream sonicIntCreateStream
 #define sonicDestroyStream sonicIntDestroyStream
 #define sonicWriteFloatToStream sonicIntWriteFloatToStream
+#define sonicWriteDoubleToStream sonicIntWriteDoubleToStream
 #define sonicWriteShortToStream sonicIntWriteShortToStream
 #define sonicWriteUnsignedCharToStream sonicIntWriteUnsignedCharToStream
 #define sonicReadFloatFromStream sonicIntReadFloatFromStream
+#define sonicReadDoubleFromStream sonicIntReadDoubleFromStream
 #define sonicReadShortFromStream sonicIntReadShortFromStream
 #define sonicReadUnsignedCharFromStream sonicIntReadUnsignedCharFromStream
 #define sonicFlushStream sonicIntFlushStream
@@ -107,8 +124,7 @@ extern "C" {
 
 #endif /* SONIC_INTERNAL */
 
-/* This specifies the range of voice pitches we try to match.
-   Note that if we go lower than 65, we could overflow in findPitchInRange */
+/* This specifies the range of voice pitches we try to match. */
 #ifndef SONIC_MIN_PITCH
 #define SONIC_MIN_PITCH 65
 #endif  /* SONIC_MIN_PITCH */
@@ -149,10 +165,12 @@ void sonicDestroyStream(sonicStream stream);
 void sonicSetUserData(sonicStream stream, void *userData);
 /* Retrieve user data attached to the stream. */
 void *sonicGetUserData(sonicStream stream);
-/* Use this to write floating point data to be speed up or down into the stream.
-   Values must be between -1 and 1.  Return 0 if memory realloc failed,
-   otherwise 1 */
+/* Write finite floating-point audio. Values outside [-1, 1] are allowed
+   and are not clipped by the floating-point core. Return 0 on failure,
+   otherwise 1. */
 int sonicWriteFloatToStream(sonicStream stream, const float* samples, int numSamples);
+/* Full double precision is retained when built with SONIC_SAMPLE_BITS=64. */
+int sonicWriteDoubleToStream(sonicStream stream, const double* samples, int numSamples);
 /* Use this to write 16-bit data to be speed up or down into the stream.
    Return 0 if memory realloc failed, otherwise 1 */
 int sonicWriteShortToStream(sonicStream stream, const short* samples, int numSamples);
@@ -164,6 +182,8 @@ int sonicWriteUnsignedCharToStream(sonicStream stream, const unsigned char* samp
    will be available, and zero is returned, which is not an error condition. */
 int sonicReadFloatFromStream(sonicStream stream, float* samples,
                              int maxSamples);
+/* Read floating-point audio as double (native in the 64-bit build). */
+int sonicReadDoubleFromStream(sonicStream stream, double* samples, int maxSamples);
 /* Use this to read 16-bit data out of the stream.  Sometimes no data will
    be available, and zero is returned, which is not an error condition. */
 int sonicReadShortFromStream(sonicStream stream, short* samples,
@@ -295,6 +315,10 @@ int sonicWritePGM(sonicBitmap bitmap, char* fileName);
 void sonicAddPitchPeriodToSpectrogram(sonicSpectrogram spectrogram,
                                       short* samples, int numSamples,
                                       int numChannels);
+/* Internal floating-point spectrogram input, matching the library build. */
+void sonicAddNativePitchPeriodToSpectrogram(sonicSpectrogram spectrogram,
+                                             const sonicSample* samples,
+                                             int numSamples, int numChannels);
 #endif  /* SONIC_SPECTROGRAM */
 
 #ifdef __cplusplus

@@ -41,6 +41,11 @@ CFLAGS=-Wall -Wno-unused-function -g -ansi -fPIC -pthread
 
 CC ?= gcc
 
+# Select the internal audio sample precision (32 or 64).
+# Run make clean before changing this setting.
+SAMPLE_BITS ?= 32
+CPPFLAGS += -DSONIC_SAMPLE_BITS=$(SAMPLE_BITS)
+
 # Set NO_MALLOC=1 as a parameter to make to compile Sonic with static buffers
 # instead of calling malloc.  This is usefule primarily on microcontrollers.
 ifeq ($(NO_MALLOC), 1)
@@ -49,7 +54,12 @@ ifeq ($(NO_MALLOC), 1)
   ifdef MAX_MEMORY
     CFLAGS+= -DSONIC_MAX_MEMORY=$(MAX_MEMORY)
   else
-    CFLAGS+= -DSONIC_MAX_MEMORY=4096
+    # Scale the original 4096-byte PCM16 arena for the sample width.
+    ifeq ($(SAMPLE_BITS), 64)
+      CFLAGS+= -DSONIC_MAX_MEMORY=16384
+    else
+      CFLAGS+= -DSONIC_MAX_MEMORY=8192
+    endif
   endif
 endif
 
@@ -137,7 +147,7 @@ uninstall:
 	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_NAME)
 
 clean:
-	rm -f *.o sonic sonic_lite sonic_experimental $(LIB_NAME)* libsonic.a libsonic_internal.a test.wav
+	rm -f *.o sonic sonic_lite sonic_experimental $(LIB_NAME)* libsonic.a libsonic_internal.a test.wav sonic_unit_test sonic_float_test32 sonic_float_test64
 
 check:
 	./sonic -s 2.0 ./samples/talking.wav ./test.wav
@@ -146,15 +156,23 @@ test: sonic_unit_test
 	./sonic_unit_test
 
 sonic_unit_test: tests/runtests.c tests/sonic_api_test.c tests/input_clamping_test.c tests/genwave.c sonic.c sonic.h tests/tests.h tests/genwave.h
-	$(CC) $(CFLAGS) -I. -o sonic_unit_test tests/runtests.c tests/sonic_api_test.c tests/input_clamping_test.c tests/genwave.c sonic.c -lm
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -o sonic_unit_test tests/runtests.c tests/sonic_api_test.c tests/input_clamping_test.c tests/genwave.c sonic.c -lm
+
+# Compile the same regression suite with both native sample precisions.
+.PHONY: test-float
+test-float:
+	$(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=32 -I. -o sonic_float_test32 tests/float_core_test.c sonic.c -lm $(EXTRA_SRC) $(FFTLIB)
+	./sonic_float_test32
+	$(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=64 -I. -o sonic_float_test64 tests/float_core_test.c sonic.c -lm $(EXTRA_SRC) $(FFTLIB)
+	./sonic_float_test64
 
 coverage:
-	$(CC) $(CFLAGS) -I. -fprofile-arcs -ftest-coverage -o sonic_coverage tests/runtests.c tests/sonic_api_test.c tests/input_clamping_test.c tests/genwave.c sonic.c -lm
+	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -fprofile-arcs -ftest-coverage -o sonic_coverage tests/runtests.c tests/sonic_api_test.c tests/input_clamping_test.c tests/genwave.c sonic.c -lm
 	./sonic_coverage
 	gcov -o sonic_coverage-sonic.gcno sonic.c
 
 fuzz:
-	clang -fsanitize=fuzzer -g -O1 -I. tests/fuzz_main.c sonic.c -o fuzz_sonic
+	clang $(CPPFLAGS) -fsanitize=fuzzer -g -O1 -I. tests/fuzz_main.c sonic.c -o fuzz_sonic
 
 
 libspeedy.so:

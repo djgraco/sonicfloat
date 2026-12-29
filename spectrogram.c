@@ -4,6 +4,7 @@
    This file is part of the Sonic Library.
 
    This file is licensed under the Apache 2.0 license.
+   Modified for SonicFloat: floating-point spectrogram input.
 */
 
 #ifdef  KISS_FFT
@@ -198,23 +199,33 @@ static double magnitude(fftw_complex c) {
 }
 #endif
 
-/* Add two pitch periods worth of samples to the spectrogram.  There must be
-   2*period samples.  Time should advance one pitch period for each call to
-   this function. */
-void sonicAddPitchPeriodToSpectrogram(sonicSpectrogram spectrogram,
-                                      short* samples, int numSamples,
-                                      int numChannels) {
+/* Accumulate the native floating-point samples directly. Keep the spectral
+   amplitude scale used by the legacy short-input API. */
+static void computeNativeOverlapAdd(const sonicSample* samples, int period,
+                                    int numChannels, double* ola_samples) {
+  int i, j;
+  for (i = 0; i < period; i++) {
+    double weight = (1.0 - cos(M_PI * i / period)) / 2.0;
+    double total1 = 0.0, total2 = 0.0;
+    for (j = 0; j < numChannels; j++) {
+      total1 += samples[i * numChannels + j];
+      total2 += samples[(i + period) * numChannels + j];
+    }
+    ola_samples[i] = (weight * total1 + (1.0 - weight) * total2) *
+                     (32768.0 / numChannels);
+  }
+}
+
+/* Convert the prepared overlap-add window into a spectral line. */
+static void addSpectrum(sonicSpectrogram spectrogram, double* in, int numSamples) {
   int i;
   sonicSpectrum spectrum = sonicCreateSpectrum(spectrogram);
+  int numFreqs = numSamples / 2 + 1;
   spectrum->startingSample = spectrogram->totalSamples;
   spectrogram->totalSamples += numSamples;
-  /* TODO: convert to fixed-point */
-  double* in = calloc(numSamples, sizeof(double));
-  int numFreqs = numSamples / 2 + 1;
   spectrum->numFreqs = numFreqs;
   spectrum->numSamples = numSamples;
   spectrum->power = (double*)calloc(spectrum->numFreqs, sizeof(double));
-  computeOverlapAdd(samples, numSamples, numChannels, in);
 #ifdef  KISS_FFT
   kiss_fft_cpx* cin = calloc(numFreqs, sizeof(kiss_fft_cpx));
   for (i=0; i<numFreqs; i++) {
@@ -244,6 +255,26 @@ void sonicAddPitchPeriodToSpectrogram(sonicSpectrogram spectrogram,
   }
   free(in);
   free(out);
+}
+
+/* Legacy 16-bit input for callers using the original spectrogram API. */
+void sonicAddPitchPeriodToSpectrogram(sonicSpectrogram spectrogram,
+                                      short* samples, int numSamples,
+                                      int numChannels) {
+  double* in = (double*)calloc(numSamples, sizeof(double));
+  if (in == NULL) return;
+  computeOverlapAdd(samples, numSamples, numChannels, in);
+  addSpectrum(spectrogram, in, numSamples);
+}
+
+/* Native sample input from the floating-point Sonic core. */
+void sonicAddNativePitchPeriodToSpectrogram(sonicSpectrogram spectrogram,
+                                             const sonicSample* samples,
+                                             int numSamples, int numChannels) {
+  double* in = (double*)calloc(numSamples, sizeof(double));
+  if (in == NULL) return;
+  computeNativeOverlapAdd(samples, numSamples, numChannels, in);
+  addSpectrum(spectrogram, in, numSamples);
 }
 
 /* Linearly interpolate the power at a given position in the spectrogram. */

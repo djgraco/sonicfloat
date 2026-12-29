@@ -141,9 +141,8 @@ static void testProcessing(int quality, float speed, float pitch, float rate,
 
 /* Resampling reference derived from the upstream 12-tap Hann-windowed sinc
    formula. The table is calculated independently at runtime for this test,
-   rather than reading the library's table. The output frame index directly
-   determines the original phase, so the test also checks phase scheduling
-   across writes, reads, and complete rate-position cycles. */
+   rather than reading the library's table. The output frame index and requested
+   rate give a direct reference for phase scheduling across writes and reads. */
 #define REF_TAPS 12
 #define REF_GRID 50
 #define REF_TABLE_SIZE (REF_TAPS * REF_GRID + 1)
@@ -162,10 +161,12 @@ static void makeReferenceSinc(double* table) {
 
 static double referenceSincSample(const double* table, const double* input,
                                   int inputFrames, int channels, int channel,
-                                  int outputFrame, int oldRate, int newRate) {
-  size_t phase = (size_t)outputFrame * oldRate;
-  size_t position = phase / newRate;
-  double fraction = (double)(newRate - 1 - phase % newRate) / newRate;
+                                  int outputFrame, double rate) {
+  /* Independent direct evaluation of output time, not the decoder's
+     fixed-point phase accumulator. These rates are exactly representable. */
+  double phase = outputFrame * rate;
+  size_t position = (size_t)floor(phase);
+  double fraction = 1.0 - (phase - position);
   double gridPhase = fraction * REF_GRID;
   int index = (int)gridPhase;
   double remainder = gridPhase - index;
@@ -173,7 +174,8 @@ static double referenceSincSample(const double* table, const double* input,
   int tap;
   for (tap = 0; tap < REF_TAPS; ++tap) {
     int left = tap * REF_GRID + index;
-    double coefficient = table[left] * (1.0 - remainder) + table[left + 1] * remainder;
+    double coefficient = table[left];
+    if (remainder != 0.0) coefficient = table[left] * (1.0 - remainder) + table[left + 1] * remainder;
     if (position + tap < (size_t)inputFrames) {
       sum += input[(position + tap) * channels + channel] * coefficient;
     }
@@ -183,7 +185,7 @@ static double referenceSincSample(const double* table, const double* input,
 
 static void checkResampledBlock(const double* table, const double* input,
                                 int channels, const double* output, int frames,
-                                int offset, int oldRate, int newRate,
+                                int offset, double rate,
                                 double* maxError) {
   int i, ch;
 #if SONIC_SAMPLE_BITS == 32
@@ -194,7 +196,7 @@ static void checkResampledBlock(const double* table, const double* input,
   for (i = 0; i < frames; ++i) {
     for (ch = 0; ch < channels; ++ch) {
       double expected = referenceSincSample(table, input, REF_FRAMES, channels,
-                                            ch, offset + i, oldRate, newRate);
+                                            ch, offset + i, rate);
       double actual = output[i * channels + ch];
       /* The second channel is 1e-9 of nominal amplitude, below a PCM16 LSB.
          Check the error relative to that scale too, rather than allowing a
@@ -217,16 +219,10 @@ static double testSincReference(int sampleRate, float rate, int channels) {
   double out[BLOCK * CHANNELS];
   double* input = (double*)malloc((size_t)REF_FRAMES * channels * sizeof(double));
   double maxError = 0.0;
-  int oldRate = sampleRate, newRate = (int)(sampleRate / rate);
-  int i, written = 0, read = 0, n, frames, expectedBeforeFlush, beforeFlush;
+  int i, written = 0, read = 0, n, frames, expectedBeforeFlush;
   sonicStream s = sonicCreateStream(sampleRate, channels);
   assert(s != NULL && input != NULL);
   makeReferenceSinc(table);
-  /* Same integer sample-rate reduction as the original Sonic. */
-  while (oldRate > (1 << 14) || newRate > (1 << 14)) {
-    oldRate /= 2;
-    newRate /= 2;
-  }
   for (i = 0; i < REF_FRAMES; ++i) {
     double wave = 1.8 * sin(2.0 * REF_PI * 220.0 * i / sampleRate) +
                   0.6 * cos(2.0 * REF_PI * 0.37 * i);
@@ -243,25 +239,23 @@ static double testSincReference(int sampleRate, float rate, int channels) {
     written += frames;
     while ((n = sonicReadDoubleFromStream(s, out, BLOCK)) > 0) {
       checkResampledBlock(table, input, channels, out, n, read,
-                          oldRate, newRate, &maxError);
+                          rate, &maxError);
       read += n;
     }
     /* The original FIR has a 12-frame lookahead. Check the exact number of
        output frames producible from the available input before flushing. */
     expectedBeforeFlush = written > REF_TAPS ?
-        (int)(((size_t)(written - REF_TAPS) * newRate + oldRate - 1) / oldRate) : 0;
+        (int)ceil((written - REF_TAPS) / (double)rate) : 0;
     assert(read == expectedBeforeFlush);
   }
-  beforeFlush = read;
   assert(sonicFlushStream(s));
   while ((n = sonicReadDoubleFromStream(s, out, BLOCK)) > 0) {
     checkResampledBlock(table, input, channels, out, n, read,
-                        oldRate, newRate, &maxError);
+                        rate, &maxError);
     read += n;
   }
-  /* The upstream flush pads with zeros and caps the result using its original
-     duration accounting. The phase and output samples must remain correct. */
-  assert(read == beforeFlush + (int)(REF_TAPS / rate + 0.5f));
+  /* Fixed controls round the complete real input duration once. */
+  assert(read == (int)floor(REF_FRAMES / (double)rate + 0.5));
   assert(sonicFlushStream(s));
   assert(sonicSamplesAvailable(s) == 0);
   sonicDestroyStream(s);
@@ -273,7 +267,8 @@ static void testSincResampler(void) {
   static const struct { int rate; float ratio; int channels; } cases[] = {
     {44100, 0.5f, 2}, {44100, 2.0f, 2}, {44100, 0.83f, 2},
     {44100, 1.25f, 2}, {44100, 1.0905077f, 2}, {44100, 0.9170040f, 2},
-    {48000, 1.001f, 2}, {96000, 1.5f, 2}, {8000, 0.7f, 1}
+    {48000, 1.001f, 2}, {96000, 1.5f, 2}, {8000, 0.7f, 1},
+    {1000, 0.05f, 1}, {1000, 20.0f, 1}
   };
   size_t i;
   double maxError = 0.0;
@@ -462,30 +457,79 @@ static void testFrameBoundsAndControls(void) {
   sonicDestroyStream(s);
 }
 
-/* A zero-length pitch-period overlap cannot implement the requested ratio.
-   Reject rather than loop, pretend success or expose partially generated output. */
-static void testFailedProcessingRecovery(void) {
-  sonicStream s = sonicCreateStream(1000, 1);
-  sonicSample in[128], out[3];
+/* Exact duration for fixed controls, including previously unrepresentable
+   sub-frame overlaps. Cover very short clips, fragmented writes and reads,
+   and the independent effect of pitch on duration. */
+static void testFixedDuration(void) {
+  static const struct { int sr, frames; float speed, pitch, rate; } cases[] = {
+    {1000, 120, 20.0f, 0.05f, 1.0f}, {1000, 120, 0.05f, 20.0f, 1.0f},
+    {1000, 120, 1.0f, 0.05f, 0.05f}, {1000, 120, 1.0f, 20.0f, 20.0f},
+    {8000, 960, 0.05f, 1.0f, 0.05f}, {8000, 960, 20.0f, 0.05f, 1.0f},
+    {16000, 6400, 0.05f, 1.0f, 1.0f}, {16000, 6400, 20.0f, 1.0f, 1.0f},
+    {44100, 1, 2.0f, 1.0f, 0.7f}, {44100, 2, 1.0f, 1.3f, 1.6f},
+    {44100, 7, 0.8f, 1.2f, 1.1f}, {44100, 1024, 1.001f, 1.0f, 1.0f},
+    {48000, 3211, 0.8f, 1.3f, 1.1f}
+  };
+  sonicSample in[BLOCK], out[1024];
+  size_t c;
+  int q, i, pos, n, total, block, expected;
+  sonicStream s;
+  for (c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+    for (q = 0; q <= 1; ++q) {
+      s = sonicCreateStream(cases[c].sr, 1);
+      assert(s != NULL);
+      sonicSetQuality(s, q);
+      sonicSetSpeed(s, cases[c].speed);
+      sonicSetPitch(s, cases[c].pitch);
+      sonicSetRate(s, cases[c].rate);
+      expected = (int)floor(cases[c].frames / ((double)cases[c].speed * cases[c].rate) + 0.5);
+      pos = total = 0;
+      while (pos < cases[c].frames) {
+        block = cases[c].frames - pos;
+        if (block > BLOCK) block = BLOCK;
+        for (i = 0; i < block; ++i) in[i] = (sonicSample)(0.7 * sin((pos + i) * 0.17));
+        assert(sonicWriteNativeToStream(s, in, block));
+        pos += block;
+        while ((n = sonicReadNativeFromStream(s, out, 1024)) > 0) {
+          total += n;
+          assert(total <= expected);
+          for (i = 0; i < n; ++i) assert(out[i] == out[i] && fabs(out[i]) < 4.0);
+        }
+      }
+      assert(sonicFlushStream(s));
+      assert(sonicFlushStream(s));
+      while ((n = sonicReadNativeFromStream(s, out, 1024)) > 0) {
+        total += n;
+        for (i = 0; i < n; ++i) assert(out[i] == out[i] && fabs(out[i]) < 4.0);
+      }
+      if (total != expected) fprintf(stderr, "Duration case %lu q=%d: %d != %d\n", (unsigned long)c, q, total, expected);
+      assert(total == expected);
+      sonicDestroyStream(s);
+    }
+  }
+}
+
+/* A finalized segment can remain unread while the next segment starts.
+   These old frames must not be counted against the new duration budget. */
+static void testFinalizedPrefix(void) {
+  sonicSample in[12], out[12];
+  sonicStream s = sonicCreateStream(RATE, 1);
   int i;
   assert(s != NULL);
-  for (i = 0; i < 128; ++i) in[i] = 0;
-  in[0] = 2.0;
-  assert(sonicWriteNativeToStream(s, in, 1));
-  sonicSetSpeed(s, 20.0f);
-  sonicSetPitch(s, 0.05f);
-  assert(!sonicWriteNativeToStream(s, in, 128));
-  assert(sonicSamplesAvailable(s) == 1);
-  assert(!sonicFlushStream(s));
-  sonicSetSpeed(s, 1.0f);
-  sonicSetPitch(s, 1.0f);
-  assert(!sonicWriteNativeToStream(s, in, 1));
-  assert(sonicReadNativeFromStream(s, out, 1) == 1 && out[0] == 2.0);
-  sonicResetStream(s);
-  assert(sonicWriteNativeToStream(s, in, 3));
+  for (i = 0; i < 12; ++i) in[i] = (sonicSample)(i + 1);
+  assert(sonicWriteNativeToStream(s, in, 12));
   assert(sonicFlushStream(s));
-  assert(sonicReadNativeFromStream(s, out, 3) == 3);
-  assert(memcmp(out, in, sizeof out) == 0);
+  sonicSetRate(s, 2.0f);
+  assert(sonicWriteNativeToStream(s, in, 12));
+  assert(sonicSamplesAvailable(s) == 12);
+  assert(sonicReadNativeFromStream(s, out, 6) == 6);
+  assert(memcmp(out, in, 6 * sizeof(*in)) == 0);
+  assert(sonicFlushStream(s));
+  assert(sonicSamplesAvailable(s) == 12);
+  assert(sonicReadNativeFromStream(s, out, 6) == 6);
+  assert(memcmp(out, in + 6, 6 * sizeof(*in)) == 0);
+  assert(sonicReadNativeFromStream(s, out, 6) == 6);
+  assert(sonicSamplesAvailable(s) == 0);
   sonicDestroyStream(s);
 }
 
@@ -548,7 +592,8 @@ static void testRepeatedRateSetter(void) {
 int main(void) {
   int q;
   testFrameBoundsAndControls();
-  testFailedProcessingRecovery();
+  testFixedDuration();
+  testFinalizedPrefix();
   testRateTransitions();
   testRepeatedRateSetter();
   testPassthrough();

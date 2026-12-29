@@ -355,15 +355,22 @@ struct sonicStreamStruct {
      timeError is >= 0 again.  If slowing down, and the error is <= 0.0,
      then add a pitch period, and play samples unmodified until timeError is <=
      0 again. */
-  float samplePeriod; /* How long each output sample takes to play. */
+  double samplePeriod; /* How long each output sample takes to play. */
   /* How long we expect the entire input buffer to take to play. */
-  float inputPlayTime;
+  double inputPlayTime;
   /* The difference in when the latest output sample was played vs when we
    * wanted.  */
-  float timeError;
+  double timeError;
   int processingFailed; /* Reset required after incomplete DSP processing. */
-  int oldRatePosition;
-  int newRatePosition;
+  uint64_t ratePhase; /* Q16.48 phase relative to the current input frame. */
+  double overlapRemainder; /* Fractional overlap frames, carried across writes. */
+  int overlapMode; /* -1 slow outer regime, 1 fast outer regime, 0 ordinary. */
+  uint64_t durationInputFrames; /* Actual input, never synthetic flush padding. */
+  uint64_t durationReadFrames;  /* Current fixed-parameter segment only. */
+  int durationPrefix; /* Already finalized frames from an earlier segment. */
+  int durationVariable; /* Changed speed, pitch or rate since segment start. */
+  int flushing;
+  int flushLimit; /* Final queue size; applies after resampling. */
   int quality;
   int numChannels;
   int inputBufferSize;
@@ -426,7 +433,12 @@ float sonicGetSpeed(sonicStream stream) { return stream->speed; }
 
 /* Set the speed of the stream. */
 void sonicSetSpeed(sonicStream stream, float speed) {
-  if (speed == speed) stream->speed = CLAMP(speed, SONIC_MIN_SPEED, SONIC_MAX_SPEED);
+  if (speed != speed) return;
+  speed = CLAMP(speed, SONIC_MIN_SPEED, SONIC_MAX_SPEED);
+  if (speed != stream->speed) {
+    if (stream->durationInputFrames != 0) stream->durationVariable = 1;
+    stream->speed = speed;
+  }
 }
 
 /* Get the pitch of the stream. */
@@ -437,9 +449,9 @@ void sonicSetPitch(sonicStream stream, float pitch) {
   if (pitch != pitch) return;
   pitch = CLAMP(pitch, SONIC_MIN_PITCH_SETTING, SONIC_MAX_PITCH_SETTING);
   if (pitch != stream->pitch) {
+    if (stream->durationInputFrames != 0) stream->durationVariable = 1;
     stream->pitch = pitch;
-    stream->oldRatePosition = 0;
-    stream->newRatePosition = 0;
+    stream->ratePhase = 0;
   }
 }
 
@@ -452,9 +464,9 @@ void sonicSetRate(sonicStream stream, float rate) {
   if (rate != rate) return;
   rate = CLAMP(rate, SONIC_MIN_RATE, SONIC_MAX_RATE);
   if (rate != stream->rate) {
+    if (stream->durationInputFrames != 0) stream->durationVariable = 1;
     stream->rate = rate;
-    stream->oldRatePosition = 0;
-    stream->newRatePosition = 0;
+    stream->ratePhase = 0;
   }
 }
 
@@ -529,8 +541,15 @@ void sonicResetStream(sonicStream stream) {
   stream->remainingInputToCopy = 0;
   stream->inputPlayTime = 0.0f;
   stream->timeError = 0.0f;
-  stream->oldRatePosition = 0;
-  stream->newRatePosition = 0;
+  stream->ratePhase = 0;
+  stream->overlapMode = 0;
+  stream->overlapRemainder = 0.5;
+  stream->durationInputFrames = 0;
+  stream->durationReadFrames = 0;
+  stream->durationPrefix = 0;
+  stream->durationVariable = 0;
+  stream->flushing = 0;
+  stream->flushLimit = 0;
   stream->prevPeriod = 0;
   stream->prevMinDiff = 0.0;
 }
@@ -617,8 +636,15 @@ sonicStream sonicCreateStream(int sampleRate, int numChannels) {
   stream->pitch = 1.0f;
   stream->volume = 1.0f;
   stream->rate = 1.0f;
-  stream->oldRatePosition = 0;
-  stream->newRatePosition = 0;
+  stream->ratePhase = 0;
+  stream->overlapMode = 0;
+  stream->overlapRemainder = 0.5;
+  stream->durationInputFrames = 0;
+  stream->durationReadFrames = 0;
+  stream->durationPrefix = 0;
+  stream->durationVariable = 0;
+  stream->flushing = 0;
+  stream->flushLimit = 0;
   stream->quality = 0;
   return stream;
 }
@@ -700,7 +726,7 @@ static int enlargeInputBufferIfNeeded(sonicStream stream, int numSamples) {
    whenever adding samples to the input buffer, to keep track of total expected
    input play time accounting. */
 static void updateNumInputSamples(sonicStream stream, int numSamples) {
-  float speed = stream->speed / stream->pitch;
+  double speed = (double)stream->speed / stream->pitch;
 
   stream->numInputSamples += numSamples;
   stream->inputPlayTime += numSamples * stream->samplePeriod / speed;
@@ -819,13 +845,51 @@ static int copyToOutput(sonicStream stream, sonicSample* samples, int numSamples
   return 1;
 }
 
+/* Spectrogram streams do not produce a normal audio output. Preserve the
+   optional analysis mode rather than imposing an audio duration target. */
+static int isSpectrogramStream(sonicStream stream) {
+#ifdef SONIC_SPECTROGRAM
+  return stream->spectrogram != NULL;
+#else
+  (void)stream;
+  return 0;
+#endif
+}
+
+static int fixedDurationActive(sonicStream stream) {
+  return stream->durationInputFrames != 0 && !stream->durationVariable &&
+         !isSpectrogramStream(stream);
+}
+
+/* For an unchanging segment, the requested duration is the real input
+   count divided by speed*rate. Pitch alone must not change duration. The
+   rounded target is evaluated from the cumulative counter, not per block.
+   Earlier flushed-but-unread frames are kept separately. */
+static double remainingDuration(sonicStream stream) {
+  double target = floor((double)stream->durationInputFrames /
+                        ((double)stream->speed * stream->rate) + 0.5);
+  double remaining = target - (double)stream->durationReadFrames;
+  if (remaining < 0.0) remaining = 0.0;
+  return remaining + stream->durationPrefix;
+}
+
+static int availableOutput(sonicStream stream) {
+  int available = stream->numOutputSamples;
+  if (fixedDurationActive(stream)) {
+    double remaining = remainingDuration(stream);
+    if (remaining < available) available = (int)remaining;
+  }
+  return available;
+}
+
 /* Return the number of frames that can be read from the output buffer. */
 static int readableSamples(sonicStream stream, const void* samples, int maxSamples,
                            size_t sampleSize) {
   int count;
   size_t limit;
   if (stream == NULL || samples == NULL || maxSamples <= 0) return 0;
-  count = stream->numOutputSamples < maxSamples ? stream->numOutputSamples : maxSamples;
+  count = availableOutput(stream);
+  if (count > maxSamples) count = maxSamples;
   /* The caller's sample type can be wider than the internal sample type. */
   limit = (size_t)PTRDIFF_MAX / sampleSize / stream->numChannels;
   return limit < (size_t)count ? (int)limit : count;
@@ -839,6 +903,15 @@ static void removeOutputSamples(sonicStream stream, int numSamples) {
             (size_t)remainingSamples * sizeof(sonicSample) * stream->numChannels);
   }
   stream->numOutputSamples = remainingSamples;
+  if (fixedDurationActive(stream)) {
+    int fromPrefix = numSamples < stream->durationPrefix ? numSamples : stream->durationPrefix;
+    stream->durationPrefix -= fromPrefix;
+    if ((uint64_t)(numSamples - fromPrefix) > UINT64_MAX - stream->durationReadFrames) {
+      stream->durationVariable = 1;
+    } else {
+      stream->durationReadFrames += (uint64_t)(numSamples - fromPrefix);
+    }
+  }
 }
 
 /* Read floating-point data without an intermediate PCM conversion. */
@@ -922,45 +995,73 @@ int sonicReadUnsignedCharFromStream(sonicStream stream, unsigned char* samples,
    has.  No extra delay will be added to the output, but flushing in the middle
    of words could introduce distortion. */
 int sonicFlushStream(sonicStream stream) {
-  int maxRequired, remainingSamples, expectedOutputSamples;
-  float speed, rate, additional;
+  int maxRequired, remainingSamples, expectedOutputSamples, fixedDuration, originalOutput;
+  double speed, rate, target;
   if (stream == NULL || stream->processingFailed) return 0;
   maxRequired = stream->maxRequired;
   remainingSamples = stream->numInputSamples;
-  speed = stream->speed / stream->pitch;
-  rate = stream->rate * stream->pitch;
-  if (remainingSamples == 0 && stream->numPitchSamples == 0) return 1;
-  /* Keep the original rounding in the common case, but check the float
-     before casting or adding to the existing output count. */
-  additional = (remainingSamples / speed + stream->numPitchSamples) / rate + 0.5f;
-  if (!(additional >= 0.0f) || additional > FLT_MAX ||
-      (double)additional >= (double)(frameLimit(stream->numChannels) -
-                                      stream->numOutputSamples) + 1.0) return 0;
-  expectedOutputSamples = stream->numOutputSamples + (int)additional;
+  originalOutput = stream->numOutputSamples;
+  speed = (double)stream->speed / stream->pitch;
+  rate = (double)stream->rate * stream->pitch;
+  fixedDuration = fixedDurationActive(stream);
+  if (!fixedDuration && remainingSamples == 0 && stream->numPitchSamples == 0) goto reset;
+  if (fixedDuration) {
+    target = remainingDuration(stream);
+  } else {
+    /* Parameter automation still uses the previous approximate contract. */
+    target = stream->numOutputSamples +
+             floor((remainingSamples / speed + stream->numPitchSamples) / rate + 0.5);
+  }
+  if (!(target >= 0.0 && target <= frameLimit(stream->numChannels))) return 0;
+  expectedOutputSamples = (int)target;
 
-  /* Add enough silence to flush both input and pitch buffers. */
-  if (!enlargeInputBufferIfNeeded(stream, 2 * maxRequired)) return 0;
-  memset(stream->inputBuffer + remainingSamples * stream->numChannels, 0,
-         2 * maxRequired * sizeof(sonicSample) * stream->numChannels);
-  updateNumInputSamples(stream, 2 * maxRequired);
-  if (!sonicWriteFloatToStream(stream, NULL, 0)) return 0;
-  /* Throw away any extra samples we generated due to the silence we added */
+  /* Supply the original lookahead padding only if more output is necessary.
+     The constant-parameter duration counter never includes this padding. */
+  if (stream->numOutputSamples < expectedOutputSamples ||
+      (isSpectrogramStream(stream) && remainingSamples > 0)) {
+    if (!enlargeInputBufferIfNeeded(stream, 2 * maxRequired)) return 0;
+    memset(stream->inputBuffer + remainingSamples * stream->numChannels, 0,
+           2 * maxRequired * sizeof(sonicSample) * stream->numChannels);
+    updateNumInputSamples(stream, 2 * maxRequired);
+    stream->flushing = 1;
+    stream->flushLimit = expectedOutputSamples;
+    if (!sonicWriteFloatToStream(stream, NULL, 0)) {
+      stream->flushing = 0;
+      return 0;
+    }
+    stream->flushing = 0;
+  }
+  /* Do not expose samples beyond the rounded target, or manufacture samples
+     after DSP if a target was not reached. */
   if (stream->numOutputSamples > expectedOutputSamples) {
     stream->numOutputSamples = expectedOutputSamples;
   }
+  if (fixedDuration && stream->numOutputSamples < expectedOutputSamples) {
+    stream->numOutputSamples = originalOutput;
+    stream->processingFailed = 1;
+    return 0;
+  }
+reset:
   /* Empty input and pitch buffers */
   stream->numInputSamples = 0;
   stream->inputPlayTime = 0.0f;
   stream->timeError = 0.0f;
   stream->numPitchSamples = 0;
-  stream->oldRatePosition = 0;
-  stream->newRatePosition = 0;
+  stream->ratePhase = 0;
+  stream->overlapMode = 0;
+  stream->overlapRemainder = 0.5;
+  stream->durationInputFrames = 0;
+  stream->durationReadFrames = 0;
+  stream->durationPrefix = 0;
+  stream->durationVariable = 0;
+  stream->flushing = 0;
+  stream->flushLimit = 0;
   return 1;
 }
 
 /* Return the number of samples in the output buffer */
 int sonicSamplesAvailable(sonicStream stream) {
-  return stream != NULL ? stream->numOutputSamples : 0;
+  return stream != NULL ? availableOutput(stream) : 0;
 }
 
 /* If skip is greater than one, average skip samples together and write them to
@@ -1145,92 +1246,74 @@ static void removePitchSamples(sonicStream stream, int numSamples) {
   stream->numPitchSamples -= numSamples;
 }
 
-/* Interpolate two adjacent Hann-windowed sinc coefficients. The integer
-   indices and fractional position are derived from Sonic's original phase
-   calculation; only the interpolation arithmetic has changed. */
-static double findSincCoefficient(int i, int ratio, int width) {
+/* Resampling phase in input frames. 48 fractional bits allow precise
+   rate*pitch for the entire supported range, independent of sample rate.
+   The 12-tap Hann-windowed sinc kernel and table remain unchanged. */
+#define RATE_PHASE_ONE (UINT64_C(1) << 48)
+#define RATE_PHASE_MASK (RATE_PHASE_ONE - 1)
+
+static sonicSample interpolate(const sonicSample* in, int channels,
+                               int phaseIndex, double fraction) {
   int lobePoints = (SINC_TABLE_SIZE - 1) / SINC_FILTER_POINTS;
-  int left = i * lobePoints + (ratio * lobePoints) / width;
-  int right = left + 1;
-  int position = i * lobePoints * width + ratio * lobePoints - left * width;
-  double fraction = (double)position / width;
-  double leftVal = sincTable[left];
-  double rightVal = sincTable[right];
-
-  return leftVal + (rightVal - leftVal) * fraction;
-}
-
-/* Apply the original 12-point sinc FIR kernel to floating-point audio.
-   Coefficients and accumulation are double in both builds, and the sample
-   is converted to the configured native precision only at the output. */
-static sonicSample interpolate(sonicStream stream, const sonicSample* in,
-                               int oldSampleRate, int newSampleRate) {
-  double total = 0.0;
   int i;
-  int position = stream->newRatePosition * oldSampleRate;
-  int leftPosition = stream->oldRatePosition * newSampleRate;
-  int rightPosition = (stream->oldRatePosition + 1) * newSampleRate;
-  int ratio = rightPosition - position - 1;
-  int width = rightPosition - leftPosition;
-
+  double total = 0.0;
   for (i = 0; i < SINC_FILTER_POINTS; i++) {
-    double weight = findSincCoefficient(i, ratio, width);
-    total += (double)in[i * stream->numChannels] * weight;
+    int left = i * lobePoints + phaseIndex;
+    double weight = sincTable[left];
+    /* An exact grid point at phase 0 can select the final table entry.
+       Do not read the nonexistent right neighbour in that case. */
+    if (fraction != 0.0) weight += (sincTable[left + 1] - weight) * fraction;
+    total += (double)in[i * channels] * weight;
   }
   return (sonicSample)total;
 }
 
-/* Change the rate.  Interpolate with a sinc FIR filter using a Hann window. */
-static int adjustRate(sonicStream stream, float rate,
+/* Change rate without integer sample-rate truncation or cycle drift. */
+static int adjustRate(sonicStream stream, double rate,
                       int originalNumOutputSamples) {
-  int newSampleRate = stream->sampleRate / rate;
-  int oldSampleRate = stream->sampleRate;
   int numChannels = stream->numChannels;
-  int position;
+  int position, i;
+  int lobePoints = (SINC_TABLE_SIZE - 1) / SINC_FILTER_POINTS;
+  double scaledStep = rate * (double)RATE_PHASE_ONE;
+  uint64_t step;
   sonicSample *in, *out;
-  int i;
-  int N = SINC_FILTER_POINTS;
-
-  /* Set these values to help with the integer math */
-  while (newSampleRate > (1 << 14) || oldSampleRate > (1 << 14)) {
-    newSampleRate >>= 1;
-    oldSampleRate >>= 1;
+  /* Guard the integer conversion and phase addition before using them. */
+  if (!(scaledStep >= 1.0 && scaledStep < (double)(UINT64_MAX - RATE_PHASE_ONE))) return 0;
+  step = (uint64_t)(scaledStep + 0.5);
+  if (stream->numOutputSamples == originalNumOutputSamples && !stream->flushing) return 1;
+  if (!moveNewSamplesToPitchBuffer(stream, originalNumOutputSamples)) return 0;
+  if (stream->flushing) {
+    /* Time stretching can compress the flush padding to fewer than 12
+       frames. Provide FIR lookahead directly in the resampler domain. */
+    if (!enlargeBuffer(&stream->pitchBuffer, &stream->pitchBufferSize,
+                       stream->numPitchSamples, SINC_FILTER_POINTS, numChannels)) return 0;
+    memset(stream->pitchBuffer + stream->numPitchSamples * numChannels, 0,
+           (size_t)SINC_FILTER_POINTS * numChannels * sizeof(sonicSample));
+    stream->numPitchSamples += SINC_FILTER_POINTS;
   }
-  if (newSampleRate <= 0 || oldSampleRate <= 0) return 0;
-  if (stream->numOutputSamples == originalNumOutputSamples) {
-    return 1;
-  }
-  if (!moveNewSamplesToPitchBuffer(stream, originalNumOutputSamples)) {
-    return 0;
-  }
-  /* Leave at least N pitch sample in the buffer */
-  for (position = 0; position < stream->numPitchSamples - N; position++) {
-    while ((stream->oldRatePosition + 1) * newSampleRate >
-           stream->newRatePosition * oldSampleRate) {
-      if (!enlargeOutputBufferIfNeeded(stream, 1)) {
-        return 0;
-      }
+  for (position = 0; position < stream->numPitchSamples - SINC_FILTER_POINTS; position++) {
+    while (stream->ratePhase < RATE_PHASE_ONE) {
+      uint64_t grid = (RATE_PHASE_ONE - stream->ratePhase) * (uint64_t)lobePoints;
+      int phaseIndex = (int)(grid >> 48);
+      double fraction = (double)(grid & RATE_PHASE_MASK) / (double)RATE_PHASE_ONE;
+      if (stream->flushing && stream->numOutputSamples >= stream->flushLimit) return 1;
+      if (!enlargeOutputBufferIfNeeded(stream, 1)) return 0;
       out = stream->outputBuffer + stream->numOutputSamples * numChannels;
       in = stream->pitchBuffer + position * numChannels;
       for (i = 0; i < numChannels; i++) {
-        *out++ = interpolate(stream, in, oldSampleRate, newSampleRate);
-        in++;
+        *out++ = interpolate(in++, numChannels, phaseIndex, fraction);
       }
-      stream->newRatePosition++;
+      stream->ratePhase += step;
       stream->numOutputSamples++;
     }
-    stream->oldRatePosition++;
-    if (stream->oldRatePosition == oldSampleRate) {
-      stream->oldRatePosition = 0;
-      stream->newRatePosition = 0;
-    }
+    stream->ratePhase -= RATE_PHASE_ONE;
   }
   removePitchSamples(stream, position);
   return 1;
 }
 
 /* Skip over a pitch period.  Return the number of output samples. */
-static int skipPitchPeriod(sonicStream stream, sonicSample* samples, float speed,
+static int skipPitchPeriod(sonicStream stream, sonicSample* samples, double speed,
                            int period) {
   int newSamples;
   int numChannels = stream->numChannels;
@@ -1238,11 +1321,14 @@ static int skipPitchPeriod(sonicStream stream, sonicSample* samples, float speed
   if (speed >= 2.0f) {
     /* For speeds >= 2.0, we skip over a portion of each pitch period rather
        than dropping whole pitch periods. */
-    newSamples = period / (speed - 1.0f);
+    double ideal = period / (speed - 1.0) + stream->overlapRemainder;
+    newSamples = (int)ideal;
+    stream->overlapRemainder = ideal - newSamples;
   } else {
     newSamples = period;
   }
-  if (newSamples == 0) return 0; /* Unrepresentable overlap, not OOM. */
+  /* At very high speed, consuming a period with no overlap is valid. */
+  if (newSamples == 0) return 0;
   if (!enlargeOutputBufferIfNeeded(stream, newSamples)) return -1;
   overlapAdd(newSamples, numChannels,
              stream->outputBuffer + stream->numOutputSamples * numChannels,
@@ -1252,35 +1338,52 @@ static int skipPitchPeriod(sonicStream stream, sonicSample* samples, float speed
 }
 
 /* Insert a pitch period, and determine how much input to copy directly. */
-static int insertPitchPeriod(sonicStream stream, sonicSample* samples, float speed,
+static int insertPitchPeriod(sonicStream stream, sonicSample* samples, double speed,
                              int period) {
-  int newSamples;
+  int newSamples, repetitions = 1, total, j;
   sonicSample* out;
   int numChannels = stream->numChannels;
-
-  if (speed <= 0.5f) {
-    newSamples = period * speed / (1.0f - speed);
+  if (speed <= 0.5) {
+    double ideal = period * speed / (1.0 - speed);
+    double accumulated = ideal + stream->overlapRemainder;
+    if (!(ideal > 0.0)) return -1;
+    if (accumulated < 1.0) {
+      /* Group zero-progress insertions into a single bounded operation:
+         repeat the period until one input frame can be consumed. */
+      double needed = ceil((1.0 - stream->overlapRemainder) / ideal);
+      if (!(needed >= 1.0 && needed < INT_MAX)) return -1;
+      repetitions = (int)needed;
+      accumulated = ideal * repetitions + stream->overlapRemainder;
+      if (accumulated < 1.0) {
+        repetitions++;
+        accumulated += ideal;
+      }
+    }
+    if (!(accumulated >= 1.0 && accumulated < (double)period + 1.0)) return -1;
+    newSamples = (int)accumulated;
+    stream->overlapRemainder = accumulated - newSamples;
   } else {
     newSamples = period;
   }
-  if (newSamples == 0) return 0; /* No input progress is possible. */
-  if (!enlargeOutputBufferIfNeeded(stream, period + newSamples)) return -1;
+  if (repetitions > (frameLimit(numChannels) - newSamples) / period) return -1;
+  total = repetitions * period + newSamples;
+  if (!enlargeOutputBufferIfNeeded(stream, total)) return -1;
   out = stream->outputBuffer + stream->numOutputSamples * numChannels;
-  memcpy(out, samples, period * sizeof(sonicSample) * numChannels);
-  out =
-      stream->outputBuffer + (stream->numOutputSamples + period) * numChannels;
-  overlapAdd(newSamples, numChannels, out, samples + period * numChannels,
-             samples);
-  stream->numOutputSamples += period + newSamples;
+  for (j = 0; j < repetitions; j++) {
+    memcpy(out, samples, (size_t)period * numChannels * sizeof(sonicSample));
+    out += period * numChannels;
+  }
+  overlapAdd(newSamples, numChannels, out, samples + period * numChannels, samples);
+  stream->numOutputSamples += total;
   return newSamples;
 }
 
 /* PICOLA copies input to output until the total output samples == consumed
    input samples * speed. */
 static int copyUnmodifiedSamples(sonicStream stream, sonicSample* samples,
-                                 float speed, int position, int* newSamples) {
+                                 double speed, int position, int* newSamples) {
   int availableSamples = stream->numInputSamples - position;
-  float inputToCopyFloat =
+  double inputToCopyFloat =
       1 - stream->timeError * speed / (stream->samplePeriod * (speed - 1.0));
 
   if (!(inputToCopyFloat >= 1.0f)) return 0;
@@ -1296,13 +1399,21 @@ static int copyUnmodifiedSamples(sonicStream stream, sonicSample* samples,
 
 /* Resample as many pitch periods as we have buffered on the input.  Return 0 if
    we fail to resize an input or output buffer. */
-static int changeSpeed(sonicStream stream, float speed) {
+static int changeSpeed(sonicStream stream, double speed, int outputLimit) {
   sonicSample* samples;
   int numSamples = stream->numInputSamples;
   int position = 0, period, newSamples;
   int maxRequired = stream->maxRequired;
+  int mode = speed >= 2.0 ? 1 : (speed <= 0.5 ? -1 : 0);
+  if (mode != stream->overlapMode) {
+    stream->overlapMode = mode;
+    /* For very high speed, start with a ceiling bias so an initial short
+       segment is not discarded entirely before its first output frame. */
+    stream->overlapRemainder = mode == 1 ? 1.0 - 1e-8 : 0.5;
+    stream->timeError = 0.0;
+  }
 
-  if (stream->numInputSamples < maxRequired) {
+  if (stream->numInputSamples < maxRequired || stream->numOutputSamples >= outputLimit) {
     return 1;
   }
   do {
@@ -1330,7 +1441,7 @@ static int changeSpeed(sonicStream stream, float speed) {
 #endif /* SONIC_SPECTROGRAM */
         if (speed > 1.0) {
           newSamples = skipPitchPeriod(stream, samples, speed, period);
-          if (newSamples <= 0) return 0;
+          if (newSamples < 0) return 0;
           position += period + newSamples;
           if (speed < 2.0) {
             stream->timeError += newSamples * stream->samplePeriod -
@@ -1348,7 +1459,7 @@ static int changeSpeed(sonicStream stream, float speed) {
           }
         }
     }
-  } while (position <= numSamples - maxRequired);
+  } while (position <= numSamples - maxRequired && stream->numOutputSamples < outputLimit);
   removeInputSamples(stream, position);
   return 1;
 }
@@ -1358,17 +1469,30 @@ static int changeSpeed(sonicStream stream, float speed) {
    volume. */
 static int processStreamInput(sonicStream stream) {
   int originalNumOutputSamples = stream->numOutputSamples;
-  float rate = stream->rate * stream->pitch;
-  float localSpeed;
+  double rate = (double)stream->rate * stream->pitch;
+  double localSpeed;
+  int outputLimit = frameLimit(stream->numChannels);
 
   if (stream->numInputSamples == 0) {
     return 1;
   }
-  localSpeed =
+  localSpeed = fixedDurationActive(stream) ?
+      (double)stream->speed / stream->pitch :
       stream->numInputSamples * stream->samplePeriod / stream->inputPlayTime;
   if (!(localSpeed > 0.0f && localSpeed <= FLT_MAX)) goto failed;
+  if (stream->flushing && !isSpectrogramStream(stream)) {
+    double needed = stream->flushLimit - originalNumOutputSamples;
+    if (rate != 1.0 || stream->numPitchSamples != 0) {
+      needed = ceil(needed * rate + (double)stream->ratePhase / (double)RATE_PHASE_ONE) +
+               SINC_FILTER_POINTS - stream->numPitchSamples;
+    }
+    if (needed < 0.0) needed = 0.0;
+    if (needed < outputLimit - originalNumOutputSamples) {
+      outputLimit = originalNumOutputSamples + (int)needed;
+    }
+  }
   if (localSpeed > 1.00001 || localSpeed < 0.99999) {
-    if (!changeSpeed(stream, localSpeed)) goto failed;
+    if (!changeSpeed(stream, localSpeed, outputLimit)) goto failed;
   } else {
     if (!copyInputToOutput(stream, stream->numInputSamples)) goto failed;
   }
@@ -1396,6 +1520,18 @@ failed:
   return 0;
 }
 
+static int processAcceptedInput(sonicStream stream, int numSamples) {
+  if (numSamples > 0) {
+    if (stream->durationInputFrames == 0) stream->durationPrefix = stream->numOutputSamples;
+    if ((uint64_t)numSamples > UINT64_MAX - stream->durationInputFrames) {
+      stream->durationVariable = 1;
+    } else {
+      stream->durationInputFrames += (uint64_t)numSamples;
+    }
+  }
+  return processStreamInput(stream);
+}
+
 static int validInputBlock(sonicStream stream, const void* samples, int numSamples,
                            size_t sampleSize) {
   return stream != NULL && !stream->processingFailed && numSamples >= 0 &&
@@ -1411,7 +1547,7 @@ int sonicWriteFloatToStream(sonicStream stream, const float* samples,
       !addFloatSamplesToInputBuffer(stream, samples, numSamples)) {
     return 0;
   }
-  return processStreamInput(stream);
+  return processAcceptedInput(stream, numSamples);
 }
 
 /* Write double data to the input buffer and process it. */
@@ -1421,7 +1557,7 @@ int sonicWriteDoubleToStream(sonicStream stream, const double* samples,
       !addDoubleSamplesToInputBuffer(stream, samples, numSamples)) {
     return 0;
   }
-  return processStreamInput(stream);
+  return processAcceptedInput(stream, numSamples);
 }
 
 /* Write signed 16-bit PCM through the explicit integer API. */
@@ -1431,7 +1567,7 @@ int sonicWriteShortToStream(sonicStream stream, const short* samples,
       !addShortSamplesToInputBuffer(stream, samples, numSamples)) {
     return 0;
   }
-  return processStreamInput(stream);
+  return processAcceptedInput(stream, numSamples);
 }
 
 /* Simple wrapper around sonicWriteFloatToStream that does the unsigned char to
@@ -1443,7 +1579,7 @@ int sonicWriteUnsignedCharToStream(sonicStream stream,
       !addUnsignedCharSamplesToInputBuffer(stream, samples, numSamples)) {
     return 0;
   }
-  return processStreamInput(stream);
+  return processAcceptedInput(stream, numSamples);
 }
 
 /* Create a configured temporary stream for the one-shot interfaces. */

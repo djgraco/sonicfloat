@@ -65,6 +65,31 @@ int main(void) {
   sonicDestroyStream(s);
   sonicDestroyStream(NULL);
 #ifdef SONIC_NO_MALLOC
+  /* Force a real partial DSP allocation failure in the limited static arena.
+     Zero overlaps are now supported, so the old artificial failure case is
+     no longer an error. Previously queued output must remain intact. */
+  {
+    sonicSample input[128] = {0};
+    s = sonicCreateStream(1000, 1);
+    assert(s != NULL);
+    input[0] = 2.0;
+    assert(sonicWriteNativeToStream(s, input, 1));
+    sonicSetSpeed(s, 0.05f);
+    sonicSetPitch(s, 20.0f);
+    assert(!sonicWriteNativeToStream(s, input, 128));
+    assert(sonicSamplesAvailable(s) == 1);
+    assert(!sonicFlushStream(s));
+    sonicSetSpeed(s, 1.0f);
+    sonicSetPitch(s, 1.0f);
+    assert(!sonicWriteNativeToStream(s, input, 1));
+    assert(sonicReadNativeFromStream(s, out, 1) == 1 && out[0] == 2.0);
+    sonicResetStream(s);
+    assert(sonicWriteNativeToStream(s, input, 3));
+    assert(sonicFlushStream(s));
+    assert(sonicReadNativeFromStream(s, out, 3) == 3);
+    assert(memcmp(out, input, 3 * sizeof(*input)) == 0);
+    sonicDestroyStream(s);
+  }
   puts("Static arena format changes and allocation failure passed.");
 #else
   puts("Heap allocation failure and format changes passed.");

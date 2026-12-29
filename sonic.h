@@ -202,12 +202,12 @@ void *sonicGetUserData(sonicStream stream);
    failure, otherwise 1. All write functions accept NULL for a zero-frame
    block. Negative counts, unrepresentable counts and NULL buffers with
    positive counts are rejected before accessing the input. If processing
-   fails (including an unrepresentable zero-length pitch-period overlap or
-   an allocation failure during DSP), no partially processed output is exposed;
-   earlier queued output remains readable. Reset or recreate the stream before
-   processing more audio after such a failure. The integer APIs below have
-   the same error contract. No silent adjustment of combined speed/pitch/rate
-   is performed to force an otherwise unrepresentable overlap. */
+   fails (for example, an allocation failure during DSP), no partially
+   processed output is exposed; earlier queued output remains readable. Reset
+   or recreate the stream before processing more audio after such a failure.
+   The integer APIs below have the same error contract. Sub-frame overlaps
+   use fractional accounting; no silent adjustment of combined speed/pitch/
+   rate is performed. */
 int sonicWriteFloatToStream(sonicStream stream, const float* samples, int numSamples);
 /* Native with a 64-bit build; a 32-bit build converts to float on input. */
 int sonicWriteDoubleToStream(sonicStream stream, const double* samples, int numSamples);
@@ -236,12 +236,18 @@ int sonicReadUnsignedCharFromStream(sonicStream stream, unsigned char* samples,
 /* Force the sonic stream to generate output using whatever data it currently
    has.  No extra delay will be added to the output, but flushing in the middle
    of words could introduce distortion. Return 0 on failure or a NULL stream,
-   otherwise 1. A successful flush clears the resampler phase for the next
-   segment. After changing effective rate back to unity, pending resampler
-   samples are processed through the FIR path until flush/reset. Dynamic
-   parameter changes are not guaranteed to be sample-exact or click-free. */
+   otherwise 1. For a segment with fixed speed, pitch and rate, the final
+   frame count is rounded from the real input count / (speed * rate). Output
+   exceeding the currently earned duration is held until more input arrives
+   or the segment is flushed. A successful flush clears the resampler phase
+   and duration accounting for the next segment. After changing effective
+   rate back to unity, pending resampler samples are processed through the
+   FIR path until flush/reset. Dynamic
+   parameter changes use approximate timing, and are not guaranteed to be
+   sample-exact or click-free. Extreme ratios may produce audible artifacts;
+   accurate length is not a guarantee of perceptual quality. */
 int sonicFlushStream(sonicStream stream);
-/* Return the number of samples in the output buffer */
+/* Return the number of frames currently available for reading. */
 int sonicSamplesAvailable(sonicStream stream);
 /* Get the speed of the stream. */
 float sonicGetSpeed(sonicStream stream);

@@ -19,15 +19,21 @@ round and saturate on integer output. There is no PCM conversion when using
 floating-point input and output. Speed, pitch and rate controls retain their
 original float parameter types; sample counts are still frames.
 
-At this stage the resampler uses the original quantized sinc coefficient
-table and phase calculation, but multiplies and accumulates floating-point
-samples without PCM clipping. The coefficient upgrade is a later stage.
+The resampler preserves Sonic's original 12-point Hann-windowed sinc FIR,
+601-point lookup grid, linear coefficient interpolation and integer phase
+schedule. The normalized sinc coefficients, coefficient interpolation and
+sample accumulation use double arithmetic in both builds. There is no
+fixed-point coefficient or PCM scaling in the floating-point resampler.
+The float32 build rounds output samples to float; the float64 build retains
+double precision. Filter length, cutoff, phase schedule and aliasing behavior
+are intentionally not redesigned at this stage.
 The Java, lite and experimental implementations have not been ported.
 Static-buffer builds (SONIC_NO_MALLOC) require more memory for wider samples;
 the default arena size is scaled accordingly. Set MAX_MEMORY when necessary
 for a particular sample rate, channel count and buffering pattern.
 Run `make test` for the upstream tests and `make test-float` for the float32
-and float64 core regression tests. This branch is not a finished release.
+and float64 core regression tests, including a reference calculation of the
+sinc resampler. This branch is not a finished release.
 
 Original Sonic README
 ---------------------

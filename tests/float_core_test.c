@@ -138,11 +138,158 @@ static void testProcessing(int quality, float speed, float pitch, float rate,
   sonicDestroyStream(s);
 }
 
+/* Resampling reference derived from the upstream 12-tap Hann-windowed sinc
+   formula. The table is calculated independently at runtime for this test,
+   rather than reading the library's table. The output frame index directly
+   determines the original phase, so the test also checks phase scheduling
+   across writes, reads, and complete rate-position cycles. */
+#define REF_TAPS 12
+#define REF_GRID 50
+#define REF_TABLE_SIZE (REF_TAPS * REF_GRID + 1)
+#define REF_FRAMES 13037
+#define REF_PI 3.14159265358979323846
+
+static void makeReferenceSinc(double* table) {
+  int k;
+  for (k = 0; k < REF_TABLE_SIZE; ++k) {
+    double x = (double)k / REF_GRID;
+    double y = REF_PI * (x - REF_TAPS / 2.0);
+    double hann = 0.5 * (1.0 - cos(2.0 * REF_PI * x / REF_TAPS));
+    table[k] = hann * (y == 0.0 ? 1.0 : sin(y) / y);
+  }
+}
+
+static double referenceSincSample(const double* table, const double* input,
+                                  int inputFrames, int channels, int channel,
+                                  int outputFrame, int oldRate, int newRate) {
+  size_t phase = (size_t)outputFrame * oldRate;
+  size_t position = phase / newRate;
+  double fraction = (double)(newRate - 1 - phase % newRate) / newRate;
+  double gridPhase = fraction * REF_GRID;
+  int index = (int)gridPhase;
+  double remainder = gridPhase - index;
+  double sum = 0.0;
+  int tap;
+  for (tap = 0; tap < REF_TAPS; ++tap) {
+    int left = tap * REF_GRID + index;
+    double coefficient = table[left] * (1.0 - remainder) + table[left + 1] * remainder;
+    if (position + tap < (size_t)inputFrames) {
+      sum += input[(position + tap) * channels + channel] * coefficient;
+    }
+  }
+  return (double)(sonicSample)sum;
+}
+
+static void checkResampledBlock(const double* table, const double* input,
+                                int channels, const double* output, int frames,
+                                int offset, int oldRate, int newRate,
+                                double* maxError) {
+  int i, ch;
+#if SONIC_SAMPLE_BITS == 32
+  const double tolerance = 4e-7;
+#else
+  const double tolerance = 2e-13;
+#endif
+  for (i = 0; i < frames; ++i) {
+    for (ch = 0; ch < channels; ++ch) {
+      double expected = referenceSincSample(table, input, REF_FRAMES, channels,
+                                            ch, offset + i, oldRate, newRate);
+      double actual = output[i * channels + ch];
+      /* The second channel is 1e-9 of nominal amplitude, below a PCM16 LSB.
+         Check the error relative to that scale too, rather than allowing a
+         small signal to disappear within a full-scale absolute tolerance. */
+      double scale = ch == 0 ? 1.0 : 1e-9;
+      double error = fabs(actual - expected) / scale;
+      if (!(error <= tolerance)) {
+        fprintf(stderr, "Sinc reference mismatch at frame %d, channel %d: "
+                        "expected %.17g, got %.17g (scaled error %.9g)\n",
+                offset + i, ch, expected, actual, error);
+        abort();
+      }
+      if (error > *maxError) *maxError = error;
+    }
+  }
+}
+
+static double testSincReference(int sampleRate, float rate, int channels) {
+  double table[REF_TABLE_SIZE];
+  double out[BLOCK * CHANNELS];
+  double* input = (double*)malloc((size_t)REF_FRAMES * channels * sizeof(double));
+  double maxError = 0.0;
+  int oldRate = sampleRate, newRate = (int)(sampleRate / rate);
+  int i, written = 0, read = 0, n, frames, expectedBeforeFlush, beforeFlush;
+  sonicStream s = sonicCreateStream(sampleRate, channels);
+  assert(s != NULL && input != NULL);
+  makeReferenceSinc(table);
+  /* Same integer sample-rate reduction as the original Sonic. */
+  while (oldRate > (1 << 14) || newRate > (1 << 14)) {
+    oldRate /= 2;
+    newRate /= 2;
+  }
+  for (i = 0; i < REF_FRAMES; ++i) {
+    double wave = 1.8 * sin(2.0 * REF_PI * 220.0 * i / sampleRate) +
+                  0.6 * cos(2.0 * REF_PI * 0.37 * i);
+    /* Include an impulse and values above full scale. Represent each input
+       exactly as the selected internal sample type would store it. */
+    if (i == REF_FRAMES / 2) wave += 2.0;
+    input[i * channels] = (double)(sonicSample)wave;
+    if (channels == 2) input[i * channels + 1] = (double)(sonicSample)(wave * -1e-9);
+  }
+  sonicSetRate(s, rate);
+  while (written < REF_FRAMES) {
+    frames = REF_FRAMES - written < BLOCK ? REF_FRAMES - written : BLOCK;
+    assert(sonicWriteDoubleToStream(s, input + written * channels, frames));
+    written += frames;
+    while ((n = sonicReadDoubleFromStream(s, out, BLOCK)) > 0) {
+      checkResampledBlock(table, input, channels, out, n, read,
+                          oldRate, newRate, &maxError);
+      read += n;
+    }
+    /* The original FIR has a 12-frame lookahead. Check the exact number of
+       output frames producible from the available input before flushing. */
+    expectedBeforeFlush = written > REF_TAPS ?
+        (int)(((size_t)(written - REF_TAPS) * newRate + oldRate - 1) / oldRate) : 0;
+    assert(read == expectedBeforeFlush);
+  }
+  beforeFlush = read;
+  assert(sonicFlushStream(s));
+  while ((n = sonicReadDoubleFromStream(s, out, BLOCK)) > 0) {
+    checkResampledBlock(table, input, channels, out, n, read,
+                        oldRate, newRate, &maxError);
+    read += n;
+  }
+  /* The upstream flush pads with zeros and caps the result using its original
+     duration accounting. The phase and output samples must remain correct. */
+  assert(read == beforeFlush + (int)(REF_TAPS / rate + 0.5f));
+  assert(sonicFlushStream(s));
+  assert(sonicSamplesAvailable(s) == 0);
+  sonicDestroyStream(s);
+  free(input);
+  return maxError;
+}
+
+static void testSincResampler(void) {
+  static const struct { int rate; float ratio; int channels; } cases[] = {
+    {44100, 0.5f, 2}, {44100, 2.0f, 2}, {44100, 0.83f, 2},
+    {44100, 1.25f, 2}, {44100, 1.0905077f, 2}, {44100, 0.9170040f, 2},
+    {48000, 1.001f, 2}, {96000, 1.5f, 2}, {8000, 0.7f, 1}
+  };
+  size_t i;
+  double maxError = 0.0;
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    double error = testSincReference(cases[i].rate, cases[i].ratio, cases[i].channels);
+    if (error > maxError) maxError = error;
+  }
+  printf("Sinc reference (%d-bit): %lu cases, max scaled error %.9g.\n",
+         SONIC_SAMPLE_BITS, (unsigned long)(sizeof(cases) / sizeof(cases[0])), maxError);
+}
+
 int main(void) {
   int q;
   testPassthrough();
   testPcm();
   testVolume();
+  testSincResampler();
   for (q = 0; q <= 1; ++q) {
     testProcessing(q, 0.7f, 1.0f, 1.0f, RATE, 2);
     testProcessing(q, 0.5f, 1.0f, 1.0f, RATE, 1);

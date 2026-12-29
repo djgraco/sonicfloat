@@ -38,21 +38,21 @@ jobs:
           set "CXXFLAGS=/nologo /O2 /W3 /MT /TP /EHsc /std:c++14 /fp:precise /D_CRT_SECURE_NO_WARNINGS /DSONIC_SAMPLE_BITS=${{ matrix.bits }} /I."
           cl %CCFLAGS% /c sonic.c /Fo:sonic.obj || exit /b 1
           lib /nologo /out:sonic_static.lib sonic.obj || exit /b 1
-          cl %CCFLAGS% tests\runtests.c tests\sonic_api_test.c tests\input_clamping_test.c tests\genwave.c sonic_static.lib /Fe:unit_test.exe || exit /b 1
+          cl %CCFLAGS% tests\runtests.c tests\sonic_api_test.c tests\input_clamping_test.c tests\genwave.c /Fe:unit_test.exe /link sonic_static.lib || exit /b 1
           unit_test.exe || exit /b 1
-          cl %CCFLAGS% tests\float_core_test.c sonic_static.lib /Fe:float_core_test.exe || exit /b 1
+          cl %CCFLAGS% tests\float_core_test.c /Fe:float_core_test.exe /link sonic_static.lib || exit /b 1
           float_core_test.exe || exit /b 1
-          cl %CXXFLAGS% tests\float_api_cpp_test.cpp sonic_static.lib /Fe:float_api_cpp_test.exe || exit /b 1
+          cl %CXXFLAGS% tests\float_api_cpp_test.cpp /Fe:float_api_cpp_test.exe /link sonic_static.lib || exit /b 1
           float_api_cpp_test.exe || exit /b 1
           cl %CCFLAGS% /DSONIC_INTERNAL /c sonic.c /Fo:sonic_internal.obj || exit /b 1
-          cl %CXXFLAGS% /DSONIC_INTERNAL tests\float_api_cpp_test.cpp sonic_internal.obj /Fe:float_api_internal_test.exe || exit /b 1
+          cl %CXXFLAGS% /DSONIC_INTERNAL tests\float_api_cpp_test.cpp /Fe:float_api_internal_test.exe /link sonic_internal.obj || exit /b 1
           float_api_internal_test.exe || exit /b 1
           cl %CCFLAGS% /Dcalloc=sonicTestCalloc /c sonic.c /Fo:sonic_alloc.obj || exit /b 1
-          cl %CCFLAGS% tests\float_alloc_test.c sonic_alloc.obj /Fe:float_alloc_test.exe || exit /b 1
+          cl %CCFLAGS% tests\float_alloc_test.c /Fe:float_alloc_test.exe /link sonic_alloc.obj || exit /b 1
           float_alloc_test.exe || exit /b 1
           cl %CCFLAGS% /DSONIC_NO_MALLOC /DSONIC_MAX_MEMORY=131072 tests\float_alloc_test.c sonic.c /Fe:float_alloc_static_test.exe || exit /b 1
           float_alloc_static_test.exe || exit /b 1
           if "${{ matrix.bits }}" == "64" (
-            cl /nologo /O2 /W3 /MT /TP /EHsc /std:c++14 /DSONIC_SAMPLE_BITS=32 /DEXPECT_SAMPLE_BITS=64 /I. tests\float_api_cpp_test.cpp sonic_static.lib /Fe:float_api_mixed_test.exe || exit /b 1
+            cl /nologo /O2 /W3 /MT /TP /EHsc /std:c++14 /DSONIC_SAMPLE_BITS=32 /DEXPECT_SAMPLE_BITS=64 /I. tests\float_api_cpp_test.cpp /Fe:float_api_mixed_test.exe /link sonic_static.lib || exit /b 1
             float_api_mixed_test.exe || exit /b 1
           )

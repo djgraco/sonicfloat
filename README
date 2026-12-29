@@ -67,7 +67,8 @@ mismatch checks and allocation-failure tests (heap and static arena).
 Run make test-quality for exact duration, silence, stereo isolation,
 headroom and sub-PCM16 preservation during active processing. The optional
 Python spectral audit and its limitations are documented in
-doc/quality-audit-5a.md.
+doc/quality-audit-5a.md. The measured legacy resampler response, aliasing,
+imaging and phase behavior are documented in doc/resampler-audit-5b1.md.
 This branch is not a finished release.
 
 Original Sonic README

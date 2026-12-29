@@ -11,6 +11,16 @@ time. Compile all library source files with the same precision setting.
 The float and double stream API signatures are independent of this setting:
 - sonicWriteFloatToStream / sonicReadFloatFromStream: native in 32-bit mode.
 - sonicWriteDoubleToStream / sonicReadDoubleFromStream: native in 64-bit mode.
+Both entry-point pairs are always exported, independently of the library
+build. sonicGetSampleBits() reports the linked library's actual precision.
+For C/C++ clients compiled with the same SONIC_SAMPLE_BITS setting, the
+sonicSample type and sonicWriteNativeToStream / sonicReadNativeFromStream
+aliases select the matching API without any runtime type dispatch. A host
+such as foobar2000 can select 32 for float audio samples and 64 for double.
+Compile sonic.c as C and apply the same precision definition to the C/C++
+client sources; a separate DLL or dependency is not required for embedding.
+Existing SONIC_INTERNAL symbol aliases continue to be available.
+
 The non-native float/double API converts only at the API boundary. Floating-
 point samples use nominal full scale +/-1; finite values outside that range
 are allowed and are not clipped to PCM limits by the core. The legacy signed
@@ -18,6 +28,22 @@ are allowed and are not clipped to PCM limits by the core. The legacy signed
 round and saturate on integer output. There is no PCM conversion when using
 floating-point input and output. Speed, pitch and rate controls retain their
 original float parameter types; sample counts are still frames.
+
+Stream lifecycle:
+- sonicFlushStream finishes buffered audio at the end of a stream.
+- sonicResetStream discards pending input/output, pitch history and resampler
+  phase without allocating new buffers. Use on seek or a discontinuity.
+  Current settings, format and user data remain unchanged.
+- sonicSetStreamFormat(stream, rate, channels) changes both format fields,
+  drops pending audio on success and returns 0 if allocation fails, leaving
+  the previous format and buffered audio intact. Legacy void setters keep
+  their original signatures and discard buffered audio on success.
+- The legacy sonicChangeFloatSpeed and sonicChangeShortSpeed functions
+  retain their original in-place signatures. The caller must provide enough
+  space for the actual output, not merely the input length.
+- sonicChangeDoubleSpeed accepts a separate capacitySamples argument, in
+  frames. It does not overwrite the caller's samples if capacity is
+  insufficient or processing fails. Prefer streaming for unknown lengths.
 
 The resampler preserves Sonic's original 12-point Hann-windowed sinc FIR,
 601-point lookup grid, linear coefficient interpolation and integer phase
@@ -33,7 +59,10 @@ the default arena size is scaled accordingly. Set MAX_MEMORY when necessary
 for a particular sample rate, channel count and buffering pattern.
 Run `make test` for the upstream tests and `make test-float` for the float32
 and float64 core regression tests, including a reference calculation of the
-sinc resampler. This branch is not a finished release.
+sinc resampler and stream reset/format changes. Run make test-api (using the
+default core build) for C++ linkage, SONIC_INTERNAL aliases, precision
+mismatch checks and allocation-failure tests (heap and static arena).
+This branch is not a finished release.
 
 Original Sonic README
 ---------------------

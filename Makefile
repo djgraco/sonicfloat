@@ -147,7 +147,7 @@ uninstall:
 	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_NAME)
 
 clean:
-	rm -f *.o sonic sonic_lite sonic_experimental $(LIB_NAME)* libsonic.a libsonic_internal.a test.wav sonic_unit_test sonic_float_test32 sonic_float_test64
+	rm -f *.o sonic sonic_lite sonic_experimental $(LIB_NAME)* libsonic.a libsonic_internal.a test.wav sonic_unit_test sonic_float_test32 sonic_float_test64 sonic_float_api_test* sonic_float_alloc_test*
 
 check:
 	./sonic -s 2.0 ./samples/talking.wav ./test.wav
@@ -165,6 +165,26 @@ test-float:
 	./sonic_float_test32
 	$(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=64 -I. -o sonic_float_test64 tests/float_core_test.c sonic.c -lm $(EXTRA_SRC) $(FFTLIB)
 	./sonic_float_test64
+
+# C++ clients, the SONIC_INTERNAL shim, and failure-atomic reconfiguration.
+# The static-arena test uses a bounded memory budget to force allocation failure.
+.PHONY: test-api
+test-api:
+	set -e; for bits in 32 64; do \
+	  $(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=$$bits -c sonic.c -o sonic_float_api_$$bits.o; \
+	  $(CXX) $(CXXFLAGS) -std=c++11 -DSONIC_SAMPLE_BITS=$$bits -I. tests/float_api_cpp_test.cpp sonic_float_api_$$bits.o -lm -o sonic_float_api_test$$bits; \
+	  ./sonic_float_api_test$$bits; \
+	  $(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=$$bits -DSONIC_INTERNAL -c sonic.c -o sonic_float_api_internal_$$bits.o; \
+	  $(CXX) $(CXXFLAGS) -std=c++11 -DSONIC_SAMPLE_BITS=$$bits -DSONIC_INTERNAL -I. tests/float_api_cpp_test.cpp sonic_float_api_internal_$$bits.o -lm -o sonic_float_api_test_internal$$bits; \
+	  ./sonic_float_api_test_internal$$bits; \
+	  $(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=$$bits -Dcalloc=sonicTestCalloc -c sonic.c -o sonic_float_alloc_$$bits.o; \
+	  $(CC) $(CFLAGS) -DSONIC_SAMPLE_BITS=$$bits -I. tests/float_alloc_test.c sonic_float_alloc_$$bits.o -lm -o sonic_float_alloc_test$$bits; \
+	  ./sonic_float_alloc_test$$bits; \
+	  $(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=$$bits -DSONIC_NO_MALLOC -DSONIC_MAX_MEMORY=131072 -I. tests/float_alloc_test.c sonic.c -lm -o sonic_float_alloc_test_static$$bits; \
+	  ./sonic_float_alloc_test_static$$bits; \
+	done
+	$(CXX) $(CXXFLAGS) -std=c++11 -DSONIC_SAMPLE_BITS=32 -DEXPECT_SAMPLE_BITS=64 -I. tests/float_api_cpp_test.cpp sonic_float_api_64.o -lm -o sonic_float_api_test_mixed
+	./sonic_float_api_test_mixed
 
 coverage:
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -fprofile-arcs -ftest-coverage -o sonic_coverage tests/runtests.c tests/sonic_api_test.c tests/input_clamping_test.c tests/genwave.c sonic.c -lm

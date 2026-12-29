@@ -274,11 +274,25 @@ static sonicMemoryAlignment memoryBufferAligned[
 static unsigned char* memoryBuffer = (unsigned char*)memoryBufferAligned;
 static size_t memoryBufferPos = 0;
 
+static size_t alignedArenaOffset(size_t offset) {
+  size_t alignment = sizeof(sonicMemoryAlignment);
+  return (offset + alignment - 1) / alignment * alignment;
+}
+
+/* Check the next allocation without modifying the arena. */
+static int arenaFit(size_t* offset, size_t len) {
+  size_t aligned = alignedArenaOffset(*offset);
+  if (aligned > SONIC_MAX_MEMORY || len > SONIC_MAX_MEMORY - aligned) {
+    return 0;
+  }
+  *offset = aligned + len;
+  return 1;
+}
+
 /* Allocate elements from a static memory buffer. */
 static void* sonicCalloc(int num, int size) {
   size_t len = (size_t)num * size;
-  size_t alignment = sizeof(sonicMemoryAlignment);
-  size_t offset = (memoryBufferPos + alignment - 1) / alignment * alignment;
+  size_t offset = alignedArenaOffset(memoryBufferPos);
   unsigned char* p;
 
   if (offset > SONIC_MAX_MEMORY || len > SONIC_MAX_MEMORY - offset) {
@@ -363,6 +377,9 @@ struct sonicStreamStruct {
   double prevMinDiff;
 };
 
+/* Report the linked library's actual compile-time sample precision. */
+int sonicGetSampleBits(void) { return SONIC_SAMPLE_BITS; }
+
 /* Attach user data to the stream. */
 void sonicSetUserData(sonicStream stream, void* userData) {
   stream->userData = userData;
@@ -372,6 +389,11 @@ void sonicSetUserData(sonicStream stream, void* userData) {
 void* sonicGetUserData(sonicStream stream) { return stream->userData; }
 
 #ifdef SONIC_SPECTROGRAM
+
+/* Private cross-file helper; both objects are built at the same precision. */
+void sonicAddNativePitchPeriodToSpectrogram(sonicSpectrogram spectrogram,
+                                             const sonicSample* samples,
+                                             int numSamples, int numChannels);
 
 /* Compute a spectrogram on the fly. */
 void sonicComputeSpectrogram(sonicStream stream) {
@@ -465,6 +487,7 @@ static void freeStreamBuffers(sonicStream stream) {
 
 /* Destroy the sonic stream. */
 void sonicDestroyStream(sonicStream stream) {
+  if (stream == NULL) return;
 #ifdef SONIC_SPECTROGRAM
   if (stream->spectrogram != NULL) {
     sonicDestroySpectrogram(stream->spectrogram);
@@ -483,55 +506,82 @@ static int computeSkip(sonicStream stream, int sampleRate) {
   return skip;
 }
 
-/* Allocate stream buffers. */
+/* Discard buffered audio without generating output or changing parameters. */
+void sonicResetStream(sonicStream stream) {
+  if (stream == NULL) return;
+  stream->numInputSamples = 0;
+  stream->numOutputSamples = 0;
+  stream->numPitchSamples = 0;
+  stream->remainingInputToCopy = 0;
+  stream->inputPlayTime = 0.0f;
+  stream->timeError = 0.0f;
+  stream->oldRatePosition = 0;
+  stream->newRatePosition = 0;
+  stream->prevPeriod = 0;
+  stream->prevMinDiff = 0.0;
+}
+
+/* Allocate a complete new buffer set before replacing the old configuration.
+   With the single-stream static arena, preflight the exact aligned layout
+   before reusing the area after the stream structure. */
 static int allocateStreamBuffers(sonicStream stream, int sampleRate,
                                  int numChannels) {
   int minPeriod = sampleRate / SONIC_MAX_PITCH;
   int maxPeriod = sampleRate / SONIC_MIN_PITCH;
   int maxRequired = 2 * maxPeriod;
+  int bufferSize = maxRequired + (maxRequired >> 2);
+  sonicSample* input = NULL;
+  sonicSample* output = NULL;
+  sonicSample* pitch = NULL;
+  sonicSample* down = NULL;
+#ifdef SONIC_NO_MALLOC
+  size_t start = (size_t)((unsigned char*)stream - memoryBuffer) + sizeof(*stream);
+  size_t end = start;
+  size_t bytes = (size_t)bufferSize * numChannels * sizeof(sonicSample);
+  if (!arenaFit(&end, bytes) || !arenaFit(&end, bytes) ||
+      !arenaFit(&end, bytes) ||
+      !arenaFit(&end, (size_t)maxRequired * sizeof(sonicSample))) {
+    return 0;
+  }
+  memoryBufferPos = start;
+#endif
 
-  /* Allocate 25% more than needed so we hopefully won't grow. */
-  stream->inputBufferSize = maxRequired + (maxRequired >> 2);
+  input = (sonicSample*)sonicCalloc(bufferSize, sizeof(sonicSample) * numChannels);
+  if (input == NULL) goto failed;
+  output = (sonicSample*)sonicCalloc(bufferSize, sizeof(sonicSample) * numChannels);
+  if (output == NULL) goto failed;
+  pitch = (sonicSample*)sonicCalloc(bufferSize, sizeof(sonicSample) * numChannels);
+  if (pitch == NULL) goto failed;
+  down = (sonicSample*)sonicCalloc(maxRequired, sizeof(sonicSample));
+  if (down == NULL) goto failed;
 
-  stream->inputBuffer =
-      (sonicSample*)sonicCalloc(stream->inputBufferSize, sizeof(sonicSample) * numChannels);
-  if (stream->inputBuffer == NULL) {
-    sonicDestroyStream(stream);
-    return 0;
-  }
-  /* Allocate 25% more than needed so we hopefully won't grow. */
-  stream->outputBufferSize = maxRequired + (maxRequired >> 2);
-  stream->outputBuffer = (sonicSample*)sonicCalloc(stream->outputBufferSize,
-                                             sizeof(sonicSample) * numChannels);
-  if (stream->outputBuffer == NULL) {
-    sonicDestroyStream(stream);
-    return 0;
-  }
-  /* Allocate 25% more than needed so we hopefully won't grow. */
-  stream->pitchBufferSize = maxRequired + (maxRequired >> 2);
-  stream->pitchBuffer =
-      (sonicSample*)sonicCalloc(stream->pitchBufferSize, sizeof(sonicSample) * numChannels);
-  if (stream->pitchBuffer == NULL) {
-    sonicDestroyStream(stream);
-    return 0;
-  }
-  int downSampleBufferSize = maxRequired;
-  stream->downSampleBuffer =
-      (sonicSample*)sonicCalloc(downSampleBufferSize, sizeof(sonicSample));
-  if (stream->downSampleBuffer == NULL) {
-    sonicDestroyStream(stream);
-    return 0;
-  }
+#ifndef SONIC_NO_MALLOC
+  freeStreamBuffers(stream);
+#endif
+  stream->inputBuffer = input;
+  stream->outputBuffer = output;
+  stream->pitchBuffer = pitch;
+  stream->downSampleBuffer = down;
+  stream->inputBufferSize = bufferSize;
+  stream->outputBufferSize = bufferSize;
+  stream->pitchBufferSize = bufferSize;
   stream->sampleRate = sampleRate;
   stream->samplePeriod = 1.0 / sampleRate;
   stream->numChannels = numChannels;
-  stream->oldRatePosition = 0;
-  stream->newRatePosition = 0;
   stream->minPeriod = minPeriod;
   stream->maxPeriod = maxPeriod;
   stream->maxRequired = maxRequired;
-  stream->prevPeriod = 0;
+  sonicResetStream(stream);
   return 1;
+
+failed:
+#ifndef SONIC_NO_MALLOC
+  sonicFree(input);
+  sonicFree(output);
+  sonicFree(pitch);
+  sonicFree(down);
+#endif
+  return 0;
 }
 
 /* Create a sonic stream.  Return NULL only if we are out of memory and cannot
@@ -546,6 +596,7 @@ sonicStream sonicCreateStream(int sampleRate, int numChannels) {
     return NULL;
   }
   if (!allocateStreamBuffers(stream, sampleRate, numChannels)) {
+    sonicDestroyStream(stream);
     return NULL;
   }
   stream->speed = 1.0f;
@@ -561,23 +612,28 @@ sonicStream sonicCreateStream(int sampleRate, int numChannels) {
 /* Get the sample rate of the stream. */
 int sonicGetSampleRate(sonicStream stream) { return stream->sampleRate; }
 
-/* Set the sample rate of the stream.  This will cause samples buffered in the
-   stream to be lost. */
-void sonicSetSampleRate(sonicStream stream, int sampleRate) {
+/* Change both format parameters atomically, retaining audio on failure. */
+int sonicSetStreamFormat(sonicStream stream, int sampleRate, int numChannels) {
+  if (stream == NULL) return 0;
   sampleRate = CLAMP(sampleRate, SONIC_MIN_SAMPLE_RATE, SONIC_MAX_SAMPLE_RATE);
-  freeStreamBuffers(stream);
-  allocateStreamBuffers(stream, sampleRate, stream->numChannels);
+  numChannels = CLAMP(numChannels, SONIC_MIN_CHANNELS, SONIC_MAX_CHANNELS);
+  if (sampleRate == stream->sampleRate && numChannels == stream->numChannels) {
+    sonicResetStream(stream);
+    return 1;
+  }
+  return allocateStreamBuffers(stream, sampleRate, numChannels);
+}
+
+/* Legacy setters retain their signatures and discard audio on success. */
+void sonicSetSampleRate(sonicStream stream, int sampleRate) {
+  if (stream != NULL) sonicSetStreamFormat(stream, sampleRate, stream->numChannels);
 }
 
 /* Get the number of channels. */
 int sonicGetNumChannels(sonicStream stream) { return stream->numChannels; }
 
-/* Set the num channels of the stream.  This will cause samples buffered in the
-   stream to be lost. */
 void sonicSetNumChannels(sonicStream stream, int numChannels) {
-  numChannels = CLAMP(numChannels, SONIC_MIN_CHANNELS, SONIC_MAX_CHANNELS);
-  freeStreamBuffers(stream);
-  allocateStreamBuffers(stream, stream->sampleRate, numChannels);
+  if (stream != NULL) sonicSetStreamFormat(stream, stream->sampleRate, numChannels);
 }
 
 /* Enlarge the output buffer if needed. */
@@ -740,8 +796,8 @@ static int copyToOutput(sonicStream stream, sonicSample* samples, int numSamples
 }
 
 /* Return the number of frames that can be read from the output buffer. */
-static int readableSamples(sonicStream stream, int maxSamples) {
-  if (maxSamples <= 0) return 0;
+static int readableSamples(sonicStream stream, const void* samples, int maxSamples) {
+  if (stream == NULL || samples == NULL || maxSamples <= 0) return 0;
   return stream->numOutputSamples < maxSamples ? stream->numOutputSamples : maxSamples;
 }
 
@@ -758,9 +814,10 @@ static void removeOutputSamples(sonicStream stream, int numSamples) {
 /* Read floating-point data without an intermediate PCM conversion. */
 int sonicReadFloatFromStream(sonicStream stream, float* samples,
                               int maxSamples) {
-  int numSamples = readableSamples(stream, maxSamples);
-  size_t count = (size_t)numSamples * stream->numChannels;
+  int numSamples = readableSamples(stream, samples, maxSamples);
+  size_t count;
   if (numSamples == 0) return 0;
+  count = (size_t)numSamples * stream->numChannels;
 #if SONIC_SAMPLE_BITS == 32
   memcpy(samples, stream->outputBuffer, count * sizeof(*samples));
 #else
@@ -775,9 +832,10 @@ int sonicReadFloatFromStream(sonicStream stream, float* samples,
 
 int sonicReadDoubleFromStream(sonicStream stream, double* samples,
                                int maxSamples) {
-  int numSamples = readableSamples(stream, maxSamples);
-  size_t count = (size_t)numSamples * stream->numChannels;
+  int numSamples = readableSamples(stream, samples, maxSamples);
+  size_t count;
   if (numSamples == 0) return 0;
+  count = (size_t)numSamples * stream->numChannels;
 #if SONIC_SAMPLE_BITS == 64
   memcpy(samples, stream->outputBuffer, count * sizeof(*samples));
 #else
@@ -806,10 +864,12 @@ static int sampleToPcm(sonicSample sample, int scale) {
 
 int sonicReadShortFromStream(sonicStream stream, short* samples,
                               int maxSamples) {
-  int numSamples = readableSamples(stream, maxSamples);
-  size_t count = (size_t)numSamples * stream->numChannels;
-  const sonicSample* buffer = stream->outputBuffer;
+  int numSamples = readableSamples(stream, samples, maxSamples);
+  size_t count;
+  const sonicSample* buffer;
   if (numSamples == 0) return 0;
+  count = (size_t)numSamples * stream->numChannels;
+  buffer = stream->outputBuffer;
   while (count--) *samples++ = (short)sampleToPcm(*buffer++, 32768);
   removeOutputSamples(stream, numSamples);
   return numSamples;
@@ -817,10 +877,12 @@ int sonicReadShortFromStream(sonicStream stream, short* samples,
 
 int sonicReadUnsignedCharFromStream(sonicStream stream, unsigned char* samples,
                                      int maxSamples) {
-  int numSamples = readableSamples(stream, maxSamples);
-  size_t count = (size_t)numSamples * stream->numChannels;
-  const sonicSample* buffer = stream->outputBuffer;
+  int numSamples = readableSamples(stream, samples, maxSamples);
+  size_t count;
+  const sonicSample* buffer;
   if (numSamples == 0) return 0;
+  count = (size_t)numSamples * stream->numChannels;
+  buffer = stream->outputBuffer;
   while (count--) *samples++ = (unsigned char)(sampleToPcm(*buffer++, 128) + 128);
   removeOutputSamples(stream, numSamples);
   return numSamples;
@@ -862,7 +924,7 @@ int sonicFlushStream(sonicStream stream) {
 
 /* Return the number of samples in the output buffer */
 int sonicSamplesAvailable(sonicStream stream) {
-  return stream->numOutputSamples;
+  return stream != NULL ? stream->numOutputSamples : 0;
 }
 
 /* If skip is greater than one, average skip samples together and write them to
@@ -1303,10 +1365,15 @@ static int processStreamInput(sonicStream stream) {
   return 1;
 }
 
+static int validInputBlock(sonicStream stream, const void* samples, int numSamples) {
+  return stream != NULL && numSamples >= 0 && (numSamples == 0 || samples != NULL);
+}
+
 /* Write floating point data to the input buffer and process it. */
 int sonicWriteFloatToStream(sonicStream stream, const float* samples,
                             int numSamples) {
-  if (!addFloatSamplesToInputBuffer(stream, samples, numSamples)) {
+  if (!validInputBlock(stream, samples, numSamples) ||
+      !addFloatSamplesToInputBuffer(stream, samples, numSamples)) {
     return 0;
   }
   return processStreamInput(stream);
@@ -1315,7 +1382,8 @@ int sonicWriteFloatToStream(sonicStream stream, const float* samples,
 /* Write double data to the input buffer and process it. */
 int sonicWriteDoubleToStream(sonicStream stream, const double* samples,
                              int numSamples) {
-  if (!addDoubleSamplesToInputBuffer(stream, samples, numSamples)) {
+  if (!validInputBlock(stream, samples, numSamples) ||
+      !addDoubleSamplesToInputBuffer(stream, samples, numSamples)) {
     return 0;
   }
   return processStreamInput(stream);
@@ -1324,7 +1392,8 @@ int sonicWriteDoubleToStream(sonicStream stream, const double* samples,
 /* Write signed 16-bit PCM through the explicit integer API. */
 int sonicWriteShortToStream(sonicStream stream, const short* samples,
                             int numSamples) {
-  if (!addShortSamplesToInputBuffer(stream, samples, numSamples)) {
+  if (!validInputBlock(stream, samples, numSamples) ||
+      !addShortSamplesToInputBuffer(stream, samples, numSamples)) {
     return 0;
   }
   return processStreamInput(stream);
@@ -1335,46 +1404,79 @@ int sonicWriteShortToStream(sonicStream stream, const short* samples,
 int sonicWriteUnsignedCharToStream(sonicStream stream,
                                    const unsigned char* samples,
                                    int numSamples) {
-  if (!addUnsignedCharSamplesToInputBuffer(stream, samples, numSamples)) {
+  if (!validInputBlock(stream, samples, numSamples) ||
+      !addUnsignedCharSamplesToInputBuffer(stream, samples, numSamples)) {
     return 0;
   }
   return processStreamInput(stream);
 }
 
-/* This is a non-stream oriented interface to just change the speed of a sound
- * sample */
+/* Create a configured temporary stream for the one-shot interfaces. */
+static sonicStream createConfiguredStream(int sampleRate, int numChannels,
+                                          float speed, float pitch, float rate,
+                                          float volume) {
+  sonicStream stream = sonicCreateStream(sampleRate, numChannels);
+  if (stream != NULL) {
+    sonicSetSpeed(stream, speed);
+    sonicSetPitch(stream, pitch);
+    sonicSetRate(stream, rate);
+    sonicSetVolume(stream, volume);
+  }
+  return stream;
+}
+
+/* Legacy in-place APIs: the caller remains responsible for output capacity. */
 int sonicChangeFloatSpeed(float* samples, int numSamples, float speed,
                           float pitch, float rate, float volume,
                           int useChordPitch, int sampleRate, int numChannels) {
-  sonicStream stream = sonicCreateStream(sampleRate, numChannels);
-
-  sonicSetSpeed(stream, speed);
-  sonicSetPitch(stream, pitch);
-  sonicSetRate(stream, rate);
-  sonicSetVolume(stream, volume);
-  sonicWriteFloatToStream(stream, samples, numSamples);
-  sonicFlushStream(stream);
-  numSamples = sonicSamplesAvailable(stream);
-  sonicReadFloatFromStream(stream, samples, numSamples);
+  sonicStream stream;
+  if (samples == NULL || numSamples <= 0) return 0;
+  stream = createConfiguredStream(sampleRate, numChannels, speed, pitch, rate, volume);
+  if (stream == NULL) return 0;
+  if (!sonicWriteFloatToStream(stream, samples, numSamples) || !sonicFlushStream(stream)) {
+    sonicDestroyStream(stream);
+    return 0;
+  }
+  numSamples = sonicReadFloatFromStream(stream, samples, sonicSamplesAvailable(stream));
   sonicDestroyStream(stream);
   return numSamples;
 }
 
-/* This is a non-stream oriented interface to just change the speed of a sound
- * sample */
 int sonicChangeShortSpeed(short* samples, int numSamples, float speed,
                           float pitch, float rate, float volume,
                           int useChordPitch, int sampleRate, int numChannels) {
-  sonicStream stream = sonicCreateStream(sampleRate, numChannels);
-
-  sonicSetSpeed(stream, speed);
-  sonicSetPitch(stream, pitch);
-  sonicSetRate(stream, rate);
-  sonicSetVolume(stream, volume);
-  sonicWriteShortToStream(stream, samples, numSamples);
-  sonicFlushStream(stream);
-  numSamples = sonicSamplesAvailable(stream);
-  sonicReadShortFromStream(stream, samples, numSamples);
+  sonicStream stream;
+  if (samples == NULL || numSamples <= 0) return 0;
+  stream = createConfiguredStream(sampleRate, numChannels, speed, pitch, rate, volume);
+  if (stream == NULL) return 0;
+  if (!sonicWriteShortToStream(stream, samples, numSamples) || !sonicFlushStream(stream)) {
+    sonicDestroyStream(stream);
+    return 0;
+  }
+  numSamples = sonicReadShortFromStream(stream, samples, sonicSamplesAvailable(stream));
   sonicDestroyStream(stream);
   return numSamples;
+}
+
+/* Check actual output length before writing to the caller's buffer. */
+int sonicChangeDoubleSpeed(double* samples, int numSamples, int capacitySamples,
+                           float speed, float pitch, float rate, float volume,
+                           int useChordPitch, int sampleRate, int numChannels) {
+  sonicStream stream;
+  int result;
+  if (samples == NULL || numSamples <= 0 || capacitySamples < numSamples) return 0;
+  stream = createConfiguredStream(sampleRate, numChannels, speed, pitch, rate, volume);
+  if (stream == NULL) return 0;
+  if (!sonicWriteDoubleToStream(stream, samples, numSamples) || !sonicFlushStream(stream)) {
+    sonicDestroyStream(stream);
+    return 0;
+  }
+  result = sonicSamplesAvailable(stream);
+  if (result > capacitySamples) {
+    sonicDestroyStream(stream);
+    return 0;
+  }
+  result = sonicReadDoubleFromStream(stream, samples, result);
+  sonicDestroyStream(stream);
+  return result;
 }

@@ -284,12 +284,158 @@ static void testSincResampler(void) {
          SONIC_SAMPLE_BITS, (unsigned long)(sizeof(cases) / sizeof(cases[0])), maxError);
 }
 
+/* The native aliases are compile-time conveniences, while the precision
+   query reports the actual linked implementation. Invalid buffer/count
+   combinations must leave a previously queued output block intact. */
+static void testNativeApi(void) {
+  sonicSample in[] = { (sonicSample)1.75, (sonicSample)-1e-12,
+                       (sonicSample)(1.0 + 1e-12), (sonicSample)-0.0 };
+  sonicSample out[4];
+  sonicStream s = sonicCreateStream(44100, 2);
+  assert(s != NULL);
+  assert(sonicGetSampleBits() == SONIC_SAMPLE_BITS);
+  assert(sizeof(sonicSample) * 8 == SONIC_SAMPLE_BITS);
+  assert(sonicWriteNativeToStream(s, in, 2));
+  assert(sonicWriteNativeToStream(s, NULL, 0));
+  assert(!sonicWriteNativeToStream(s, NULL, 1));
+  assert(!sonicWriteNativeToStream(s, in, -1));
+  assert(!sonicWriteShortToStream(s, NULL, 1));
+  assert(!sonicWriteUnsignedCharToStream(s, NULL, -1));
+  assert(sonicReadNativeFromStream(s, NULL, 2) == 0);
+  assert(sonicReadNativeFromStream(s, out, -1) == 0);
+  assert(sonicSamplesAvailable(s) == 2);
+  assert(sonicReadNativeFromStream(s, out, 2) == 2);
+  assert(memcmp(in, out, sizeof(in)) == 0);
+  sonicDestroyStream(s);
+}
+
+/* Read a complete processed stream. The caller provides enough capacity. */
+static int renderDouble(sonicStream s, const double* in, int frames,
+                        double* out, int capacity) {
+  int available;
+  assert(sonicWriteDoubleToStream(s, in, frames));
+  assert(sonicFlushStream(s));
+  available = sonicSamplesAvailable(s);
+  assert(available <= capacity);
+  assert(sonicReadDoubleFromStream(s, out, capacity) == available);
+  return available;
+}
+
+static void testResetAndStreamFormat(void) {
+  enum { N = 3000, CAPACITY = N * 4 };
+  double* in = (double*)malloc(N * 2 * sizeof(double));
+  double* out = (double*)malloc(CAPACITY * 2 * sizeof(double));
+  double* expected = (double*)malloc(CAPACITY * 2 * sizeof(double));
+  int i, got, ref;
+  int token = 7;
+  sonicStream s = sonicCreateStream(44100, 2);
+  sonicStream fresh;
+  assert(s && in && out && expected);
+  for (i = 0; i < N * 2; ++i) in[i] = 1.1 * sin(0.03 * i) + 1e-12;
+  sonicSetSpeed(s, 1.3f);
+  sonicSetPitch(s, 1.0905077f);
+  sonicSetRate(s, 0.9f);
+  sonicSetVolume(s, 1.2f);
+  sonicSetQuality(s, 1);
+  sonicSetUserData(s, &token);
+  assert(sonicWriteDoubleToStream(s, in, N));
+  assert(sonicSamplesAvailable(s) > 0);
+  /* Reset both pending output and partially processed pitch/tempo state. */
+  sonicResetStream(s);
+  assert(sonicSamplesAvailable(s) == 0);
+  assert(sonicGetSampleRate(s) == 44100 && sonicGetNumChannels(s) == 2);
+  assert(sonicGetSpeed(s) == 1.3f && sonicGetPitch(s) == 1.0905077f);
+  assert(sonicGetRate(s) == 0.9f && sonicGetVolume(s) == 1.2f);
+  assert(sonicGetQuality(s) == 1 && sonicGetUserData(s) == &token);
+  fresh = sonicCreateStream(44100, 2);
+  assert(fresh);
+  sonicSetSpeed(fresh, 1.3f);
+  sonicSetPitch(fresh, 1.0905077f);
+  sonicSetRate(fresh, 0.9f);
+  sonicSetVolume(fresh, 1.2f);
+  sonicSetQuality(fresh, 1);
+  got = renderDouble(s, in, N, out, CAPACITY);
+  ref = renderDouble(fresh, in, N, expected, CAPACITY);
+  assert(got > 0 && got == ref);
+  assert(memcmp(out, expected, (size_t)got * 2 * sizeof(double)) == 0);
+  sonicDestroyStream(fresh);
+
+  /* The legacy setters are expected to discard queued frames too. */
+  sonicSetSpeed(s, 1.0f);
+  sonicSetPitch(s, 1.0f);
+  sonicSetRate(s, 1.0f);
+  sonicSetVolume(s, 1.0f);
+  assert(sonicWriteDoubleToStream(s, in, N));
+  sonicSetSampleRate(s, 48000);
+  assert(sonicGetSampleRate(s) == 48000 && sonicSamplesAvailable(s) == 0);
+  assert(sonicWriteDoubleToStream(s, in, N));
+  sonicSetNumChannels(s, 1);
+  assert(sonicGetNumChannels(s) == 1 && sonicSamplesAvailable(s) == 0);
+  assert(sonicWriteDoubleToStream(s, in, N));
+  assert(sonicSetStreamFormat(s, 96000, 2));
+  assert(sonicGetSampleRate(s) == 96000 && sonicGetNumChannels(s) == 2);
+  assert(sonicSamplesAvailable(s) == 0 && sonicGetUserData(s) == &token);
+  assert(sonicWriteDoubleToStream(s, in, N));
+  assert(sonicSetStreamFormat(s, 96000, 2)); /* same format also resets */
+  assert(sonicSamplesAvailable(s) == 0);
+  assert(sonicWriteDoubleToStream(s, in, N));
+  assert(sonicReadDoubleFromStream(s, out, CAPACITY) == N);
+  for (i = 0; i < N * 2; ++i) assert(out[i] == (double)(sonicSample)in[i]);
+  sonicDestroyStream(s);
+  free(in);
+  free(out);
+  free(expected);
+}
+
+static void testOneShotApi(void) {
+  enum { N = 2000, CAPACITY = N * 3 };
+  double* in = (double*)malloc(N * 2 * sizeof(double));
+  double* buf = (double*)malloc(CAPACITY * 2 * sizeof(double));
+  double* ref = (double*)malloc(CAPACITY * 2 * sizeof(double));
+  float oldFloat[] = { -0.75f, 0.123456789f, 1e-10f, 1.75f };
+  float oldFloatExpected[4];
+  short oldShort[] = { -32768, 0, 32767, 1 };
+  short oldShortExpected[4];
+  int i, got, expected;
+  sonicStream s;
+  assert(in && buf && ref);
+  for (i = 0; i < N * 2; ++i) in[i] = 1.7 * sin(i * 0.011) + 1e-12;
+  memcpy(buf, in, N * 2 * sizeof(double));
+  /* Deliberately too little output capacity; no caller sample may change. */
+  assert(sonicChangeDoubleSpeed(buf, N, N, 0.5f, 1, 1, 1, 0, 44100, 2) == 0);
+  assert(memcmp(buf, in, N * 2 * sizeof(double)) == 0);
+  assert(sonicChangeDoubleSpeed(buf, N, N - 1, 1, 1, 1, 1, 0, 44100, 2) == 0);
+  assert(memcmp(buf, in, N * 2 * sizeof(double)) == 0);
+
+  s = sonicCreateStream(44100, 2);
+  assert(s);
+  sonicSetSpeed(s, 0.5f);
+  expected = renderDouble(s, in, N, ref, CAPACITY);
+  sonicDestroyStream(s);
+  got = sonicChangeDoubleSpeed(buf, N, CAPACITY, 0.5f, 1, 1, 1, 0, 44100, 2);
+  assert(got > N && got == expected);
+  assert(memcmp(buf, ref, (size_t)got * 2 * sizeof(double)) == 0);
+
+  memcpy(oldFloatExpected, oldFloat, sizeof(oldFloat));
+  memcpy(oldShortExpected, oldShort, sizeof(oldShort));
+  assert(sonicChangeFloatSpeed(oldFloat, 4, 1, 1, 1, 1, 0, 44100, 1) == 4);
+  assert(sonicChangeShortSpeed(oldShort, 4, 1, 1, 1, 1, 0, 44100, 1) == 4);
+  assert(memcmp(oldFloat, oldFloatExpected, sizeof(oldFloat)) == 0);
+  assert(memcmp(oldShort, oldShortExpected, sizeof(oldShort)) == 0);
+  free(in);
+  free(buf);
+  free(ref);
+}
+
 int main(void) {
   int q;
   testPassthrough();
   testPcm();
   testVolume();
   testSincResampler();
+  testNativeApi();
+  testResetAndStreamFormat();
+  testOneShotApi();
   for (q = 0; q <= 1; ++q) {
     testProcessing(q, 0.7f, 1.0f, 1.0f, RATE, 2);
     testProcessing(q, 0.5f, 1.0f, 1.0f, RATE, 1);

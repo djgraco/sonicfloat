@@ -89,6 +89,9 @@ extern "C" {
  */
 #define sonicCreateStream sonicIntCreateStream
 #define sonicDestroyStream sonicIntDestroyStream
+#define sonicGetSampleBits sonicIntGetSampleBits
+#define sonicResetStream sonicIntResetStream
+#define sonicSetStreamFormat sonicIntSetStreamFormat
 #define sonicWriteFloatToStream sonicIntWriteFloatToStream
 #define sonicWriteDoubleToStream sonicIntWriteDoubleToStream
 #define sonicWriteShortToStream sonicIntWriteShortToStream
@@ -116,6 +119,7 @@ extern "C" {
 #define sonicSetUserData sonicIntSetUserData
 #define sonicSetNumChannels sonicIntSetNumChannels
 #define sonicChangeFloatSpeed sonicIntChangeFloatSpeed
+#define sonicChangeDoubleSpeed sonicIntChangeDoubleSpeed
 #define sonicChangeShortSpeed sonicIntChangeShortSpeed
 #define sonicEnableNonlinearSpeedup sonicIntEnableNonlinearSpeedup
 #define sonicSetDurationFeedbackStrength sonicIntSetDurationFeedbackStrength
@@ -123,6 +127,17 @@ extern "C" {
 #define sonicGetSpectrogram sonicIntGetSpectrogram
 
 #endif /* SONIC_INTERNAL */
+
+/* Native-sample aliases for clients using the same precision as the library.
+   They resolve to the fixed-signature functions; sonicGetSampleBits() can
+   verify the precision of the linked library. */
+#if SONIC_SAMPLE_BITS == 32
+#define sonicWriteNativeToStream sonicWriteFloatToStream
+#define sonicReadNativeFromStream sonicReadFloatFromStream
+#else
+#define sonicWriteNativeToStream sonicWriteDoubleToStream
+#define sonicReadNativeFromStream sonicReadDoubleFromStream
+#endif
 
 /* This specifies the range of voice pitches we try to match. */
 #ifndef SONIC_MIN_PITCH
@@ -153,23 +168,38 @@ extern "C" {
 struct sonicStreamStruct;
 typedef struct sonicStreamStruct* sonicStream;
 
-/* For all of the following functions, numChannels is multiplied by numSamples
-   to determine the actual number of values read or returned. */
+/* Counts and capacities in this API are frames, not individual scalar
+   values. Each frame contains numChannels interleaved samples. The float and
+   double functions have the same signatures in both library builds.
+   Unless documented otherwise, pass a live stream and valid sample buffers. */
+
+/* Return the internal sample precision (32 or 64) of the linked library. */
+int sonicGetSampleBits(void);
 
 /* Create a sonic stream.  Return NULL only if we are out of memory and cannot
   allocate the stream. Set numChannels to 1 for mono, and 2 for stereo. */
 sonicStream sonicCreateStream(int sampleRate, int numChannels);
-/* Destroy the sonic stream. */
+/* Destroy the sonic stream. NULL is accepted. */
 void sonicDestroyStream(sonicStream stream);
+/* Discard buffered audio and reset timing, pitch history and resampler phase,
+   preserving the stream format, controls, user data and allocated buffers.
+   Use after seeking or a discontinuity; unlike flushing, creates no output. */
+void sonicResetStream(sonicStream stream);
+/* Change sample rate and channel count together, discarding buffered audio.
+   Values are clamped as in sonicCreateStream. Return 1 on success, or 0
+   if allocation fails (the old stream configuration and audio are retained).
+   Calling with the current format still resets the stream. */
+int sonicSetStreamFormat(sonicStream stream, int sampleRate, int numChannels);
 /* Attach user data to the stream. */
 void sonicSetUserData(sonicStream stream, void *userData);
 /* Retrieve user data attached to the stream. */
 void *sonicGetUserData(sonicStream stream);
 /* Write finite floating-point audio. Values outside [-1, 1] are allowed
-   and are not clipped by the floating-point core. Return 0 on failure,
-   otherwise 1. */
+   and are not clipped to PCM limits by the floating-point core. Return 0 on
+   failure, otherwise 1. All write functions accept NULL for a zero-frame
+   block. Negative counts and NULL buffers with positive counts are rejected. */
 int sonicWriteFloatToStream(sonicStream stream, const float* samples, int numSamples);
-/* Full double precision is retained when built with SONIC_SAMPLE_BITS=64. */
+/* Native with a 64-bit build; a 32-bit build converts to float on input. */
 int sonicWriteDoubleToStream(sonicStream stream, const double* samples, int numSamples);
 /* Use this to write 16-bit data to be speed up or down into the stream.
    Return 0 if memory realloc failed, otherwise 1 */
@@ -182,7 +212,8 @@ int sonicWriteUnsignedCharToStream(sonicStream stream, const unsigned char* samp
    will be available, and zero is returned, which is not an error condition. */
 int sonicReadFloatFromStream(sonicStream stream, float* samples,
                              int maxSamples);
-/* Read floating-point audio as double (native in the 64-bit build). */
+/* Read as double (native in the 64-bit build; float samples are widened in
+   a 32-bit build). */
 int sonicReadDoubleFromStream(sonicStream stream, double* samples, int maxSamples);
 /* Use this to read 16-bit data out of the stream.  Sometimes no data will
    be available, and zero is returned, which is not an error condition. */
@@ -228,28 +259,32 @@ int sonicGetQuality(sonicStream stream);
 void sonicSetQuality(sonicStream stream, int quality);
 /* Get the sample rate of the stream. */
 int sonicGetSampleRate(sonicStream stream);
-/* Set the sample rate of the stream.  This will drop any samples that have not
- * been read. */
+/* Set the sample rate, discarding buffered audio on success. For an explicit
+   success/failure result use sonicSetStreamFormat. */
 void sonicSetSampleRate(sonicStream stream, int sampleRate);
 /* Get the number of channels. */
 int sonicGetNumChannels(sonicStream stream);
-/* Set the number of channels.  This will drop any samples that have not been
- * read. */
+/* Set the channel count, discarding buffered audio on success. For an explicit
+   success/failure result use sonicSetStreamFormat. */
 void sonicSetNumChannels(sonicStream stream, int numChannels);
-/* This is a non-stream oriented interface to just change the speed of a sound
-   sample.  It works in-place on the sample array, so there must be at least
-   speed*numSamples available space in the array. Returns the new number of
-   samples. */
+/* Legacy in-place, non-streaming interfaces. The caller must allocate enough
+   space for BOTH input and all processed output (which may be longer than the
+   input when slowing down). These original signatures cannot verify capacity.
+   Prefer the streaming API when the output size is not known. Returns the
+   number of output frames, or 0 on failure. useChordPitch is deprecated. */
 int sonicChangeFloatSpeed(float* samples, int numSamples, float speed,
                           float pitch, float rate, float volume,
                           int useChordPitch, int sampleRate, int numChannels);
-/* This is a non-stream oriented interface to just change the speed of a sound
-   sample.  It works in-place on the sample array, so there must be at least
-   speed*numSamples available space in the array. Returns the new number of
-   samples. */
 int sonicChangeShortSpeed(short* samples, int numSamples, float speed,
                           float pitch, float rate, float volume,
                           int useChordPitch, int sampleRate, int numChannels);
+/* Capacity-checked double-precision in-place interface. capacitySamples is the
+   total available space in frames, NOT the number of scalar double values.
+   Returns the number of output frames, or 0 (leaving samples unmodified) on
+   failure or insufficient capacity. Native in the 64-bit library build. */
+int sonicChangeDoubleSpeed(double* samples, int numSamples, int capacitySamples,
+                           float speed, float pitch, float rate, float volume,
+                           int useChordPitch, int sampleRate, int numChannels);
 
 #ifdef SONIC_SPECTROGRAM
 /*
@@ -315,10 +350,6 @@ int sonicWritePGM(sonicBitmap bitmap, char* fileName);
 void sonicAddPitchPeriodToSpectrogram(sonicSpectrogram spectrogram,
                                       short* samples, int numSamples,
                                       int numChannels);
-/* Internal floating-point spectrogram input, matching the library build. */
-void sonicAddNativePitchPeriodToSpectrogram(sonicSpectrogram spectrogram,
-                                             const sonicSample* samples,
-                                             int numSamples, int numChannels);
 #endif  /* SONIC_SPECTROGRAM */
 
 #ifdef __cplusplus

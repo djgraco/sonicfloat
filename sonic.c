@@ -379,6 +379,8 @@ struct sonicStreamStruct {
   int numInputSamples;
   int numOutputSamples;
   int numPitchSamples;
+  int resamplerMode;
+  int pitchHistory; /* Already consumed frames retained for the centered FIR. */
   int minPeriod;
   int maxPeriod;
   int maxRequired;
@@ -486,6 +488,20 @@ void sonicSetQuality(sonicStream stream, int quality) {
   stream->quality = quality != 0? 1 : 0;
 }
 
+int sonicGetResamplerMode(sonicStream stream) {
+  return stream != NULL ? stream->resamplerMode : SONIC_RESAMPLER_LEGACY;
+}
+
+int sonicSetResamplerMode(sonicStream stream, int mode) {
+  if (stream == NULL || stream->processingFailed ||
+      (mode != SONIC_RESAMPLER_LEGACY && mode != SONIC_RESAMPLER_HANN)) return 0;
+  if (stream->resamplerMode == mode) return 1;
+  if (stream->durationInputFrames != 0 || stream->numInputSamples != 0 ||
+      stream->numPitchSamples != 0 || stream->flushing) return 0;
+  stream->resamplerMode = mode;
+  return 1;
+}
+
 /* Get the scaling factor of the stream. */
 float sonicGetVolume(sonicStream stream) { return stream->volume; }
 
@@ -538,6 +554,7 @@ void sonicResetStream(sonicStream stream) {
   stream->numInputSamples = 0;
   stream->numOutputSamples = 0;
   stream->numPitchSamples = 0;
+  stream->pitchHistory = 0;
   stream->remainingInputToCopy = 0;
   stream->inputPlayTime = 0.0f;
   stream->timeError = 0.0f;
@@ -1010,7 +1027,8 @@ int sonicFlushStream(sonicStream stream) {
   } else {
     /* Parameter automation still uses the previous approximate contract. */
     target = stream->numOutputSamples +
-             floor((remainingSamples / speed + stream->numPitchSamples) / rate + 0.5);
+             floor((remainingSamples / speed + stream->numPitchSamples -
+                    stream->pitchHistory) / rate + 0.5);
   }
   if (!(target >= 0.0 && target <= frameLimit(stream->numChannels))) return 0;
   expectedOutputSamples = (int)target;
@@ -1047,6 +1065,7 @@ reset:
   stream->inputPlayTime = 0.0f;
   stream->timeError = 0.0f;
   stream->numPitchSamples = 0;
+  stream->pitchHistory = 0;
   stream->ratePhase = 0;
   stream->overlapMode = 0;
   stream->overlapRemainder = 0.5;
@@ -1312,6 +1331,93 @@ static int adjustRate(sonicStream stream, double rate,
   return 1;
 }
 
+/* Improved Hann-sinc: a 64-input-frame base support, widening with
+   decimation. For downsampling use a 10% guard band below the target
+   Nyquist; interpolation uses the source Nyquist. Accumulate in double,
+   normalize by the full kernel sum (including zero extension at edges).
+   The sin/cos recurrence avoids two transcendental evaluations per tap.
+   No coefficient table, PCM scaling, per-kernel allocation or mutable
+   global state. The existing pitch buffer retains the required history. */
+#define HANN_RADIUS 32.0
+#define HANN_PI 3.14159265358979323846264338327950288
+
+static void hannInterpolate(sonicStream stream, int position, double fraction,
+                            double radius, double cutoff, double sincSin,
+                            double sincCos, double winSin, double winCos,
+                            sonicSample *out) {
+  int channels = stream->numChannels;
+  int i, j;
+  int first = (int)ceil(fraction - radius);
+  int last = (int)floor(fraction + radius);
+  double x = first - fraction;
+  double z = HANN_PI * cutoff * x;
+  double sn = sin(z), cs = cos(z);
+  double wn = sin(HANN_PI * x / radius), wc = cos(HANN_PI * x / radius);
+  double sum = 0.0, accum[SONIC_MAX_CHANNELS];
+  for (j = 0; j < channels; ++j) accum[j] = 0.0;
+  for (i = first; i <= last; ++i) {
+    double arg = HANN_PI * cutoff * (i - fraction);
+    double weight = (fabs(arg) < 1e-8 ? 1.0 : sn / arg) * (0.5 + 0.5 * wc);
+    double nextSn = sn * sincCos + cs * sincSin;
+    double nextWn = wn * winCos + wc * winSin;
+    sum += weight;
+    if (i >= -position && i < stream->numPitchSamples - position) {
+      const sonicSample *in = stream->pitchBuffer + (position + i) * channels;
+      for (j = 0; j < channels; ++j) accum[j] += (double)in[j] * weight;
+    }
+    cs = cs * sincCos - sn * sincSin;
+    sn = nextSn;
+    wc = wc * winCos - wn * winSin;
+    wn = nextWn;
+  }
+  for (j = 0; j < channels; ++j) out[j] = (sonicSample)(accum[j] / sum);
+}
+
+/* The logical cursor starts at the first real input frame, not the center
+   of a forward-only buffer. History is excluded from pending duration.
+   While streaming, only evaluate a frame after its future support exists.
+   On flush, samples outside the available buffer are implicitly zero. */
+static int adjustRateHann(sonicStream stream, double rate,
+                          int originalNumOutputSamples) {
+  double scale = rate > 1.0 ? rate : 1.0;
+  double radius = HANN_RADIUS * scale;
+  double cutoff = rate > 1.0 ? 0.90 / rate : 1.0;
+  double scaledStep = rate * (double)RATE_PHASE_ONE;
+  double sincSin = sin(HANN_PI * cutoff), sincCos = cos(HANN_PI * cutoff);
+  double winSin = sin(HANN_PI / radius), winCos = cos(HANN_PI / radius);
+  int half = (int)ceil(radius);
+  int position, end, keep;
+  int channels = stream->numChannels;
+  uint64_t step;
+
+  if (!(scaledStep >= 1.0 && scaledStep < (double)(UINT64_MAX - RATE_PHASE_ONE))) return 0;
+  step = (uint64_t)(scaledStep + 0.5);
+  if (!moveNewSamplesToPitchBuffer(stream, originalNumOutputSamples)) return 0;
+  end = stream->numPitchSamples - (stream->flushing ? 0 : half);
+
+  for (position = stream->pitchHistory; position < end; ++position) {
+    while (stream->ratePhase < RATE_PHASE_ONE) {
+      double fraction = (double)stream->ratePhase / (double)RATE_PHASE_ONE;
+      sonicSample *out;
+      if (stream->flushing && stream->numOutputSamples >= stream->flushLimit) return 1;
+      if (!enlargeOutputBufferIfNeeded(stream, 1)) return 0;
+      out = stream->outputBuffer + stream->numOutputSamples * channels;
+      hannInterpolate(stream, position, fraction, radius, cutoff,
+                      sincSin, sincCos, winSin, winCos, out);
+      stream->ratePhase += step;
+      stream->numOutputSamples++;
+    }
+    stream->ratePhase -= RATE_PHASE_ONE;
+  }
+  /* A ratio change may request more history than previously retained.
+     Missing past samples are zero-extended. Smooth dynamic transitions
+     (including phase continuity) are deliberately a separate task. */
+  keep = position < half ? position : half;
+  removePitchSamples(stream, position - keep);
+  stream->pitchHistory = keep;
+  return 1;
+}
+
 /* Skip over a pitch period.  Return the number of output samples. */
 static int skipPitchPeriod(sonicStream stream, sonicSample* samples, double speed,
                            int period) {
@@ -1484,7 +1590,8 @@ static int processStreamInput(sonicStream stream) {
     double needed = stream->flushLimit - originalNumOutputSamples;
     if (rate != 1.0 || stream->numPitchSamples != 0) {
       needed = ceil(needed * rate + (double)stream->ratePhase / (double)RATE_PHASE_ONE) +
-               SINC_FILTER_POINTS - stream->numPitchSamples;
+               (stream->resamplerMode == SONIC_RESAMPLER_HANN ? 0 : SINC_FILTER_POINTS) -
+               (stream->numPitchSamples - stream->pitchHistory);
     }
     if (needed < 0.0) needed = 0.0;
     if (needed < outputLimit - originalNumOutputSamples) {
@@ -1500,7 +1607,9 @@ static int processStreamInput(sonicStream stream) {
      order even when the effective rate changes back to unity. This retains
      the FIR path until flush/reset rather than stranding the old queue. */
   if (rate != 1.0f || stream->numPitchSamples != 0) {
-    if (!adjustRate(stream, rate, originalNumOutputSamples)) goto failed;
+    if (stream->resamplerMode == SONIC_RESAMPLER_HANN) {
+      if (!adjustRateHann(stream, rate, originalNumOutputSamples)) goto failed;
+    } else if (!adjustRate(stream, rate, originalNumOutputSamples)) goto failed;
   }
   if (stream->volume != 1.0f) {
     /* Adjust output volume. */

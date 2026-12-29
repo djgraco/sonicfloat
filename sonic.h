@@ -112,6 +112,8 @@ extern "C" {
 #define sonicSetVolume sonicIntSetVolume
 #define sonicGetQuality sonicIntGetQuality
 #define sonicSetQuality sonicIntSetQuality
+#define sonicGetResamplerMode sonicIntGetResamplerMode
+#define sonicSetResamplerMode sonicIntSetResamplerMode
 #define sonicGetSampleRate sonicIntGetSampleRate
 #define sonicSetSampleRate sonicIntSetSampleRate
 #define sonicGetNumChannels sonicIntGetNumChannels
@@ -277,6 +279,16 @@ int sonicGetQuality(sonicStream stream);
 /* Set the "quality".  Default 0 is virtually as good as 1, but very much
  * faster. */
 void sonicSetQuality(sonicStream stream, int quality);
+/* Resampler selection is independent of the pitch-period search quality.
+   The original kernel is the default. HANN uses a normalized adaptive
+   low-pass FIR with a larger support and centered timing. Selection is
+   allowed before writing, after reset or after a successful flush (even
+   with finalized output still queued). Returns 0 on invalid mode, NULL,
+   processing failure or a different selection within an active segment. */
+#define SONIC_RESAMPLER_LEGACY 0
+#define SONIC_RESAMPLER_HANN 1
+int sonicGetResamplerMode(sonicStream stream);
+int sonicSetResamplerMode(sonicStream stream, int mode);
 /* Get the sample rate of the stream. */
 int sonicGetSampleRate(sonicStream stream);
 /* Set the sample rate, discarding buffered audio on success. For an explicit

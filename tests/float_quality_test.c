@@ -40,7 +40,7 @@ static void drain(sonicStream stream, int sr, int q, Controls c, int mode,
   }
 }
 
-static void run(int sr, int q, Controls c, int mode) {
+static void run(int sr, int q, Controls c, int mode, int resampler) {
   sonicSample in[BLOCK * CHANNELS];
   sonicStream stream = sonicCreateStream(sr, CHANNELS);
   int i, pos, n, total = 0, expected;
@@ -51,6 +51,7 @@ static void run(int sr, int q, Controls c, int mode) {
   sonicSetPitch(stream, c.pitch);
   sonicSetRate(stream, c.rate);
   sonicSetQuality(stream, q);
+  if (!sonicSetResamplerMode(stream, resampler)) fail("resampler selection", sr, q, c, mode);
   for (pos = 0; pos < frames; pos += n) {
     n = frames - pos < BLOCK ? frames - pos : BLOCK;
     for (i = 0; i < n; ++i) {
@@ -81,15 +82,16 @@ int main(void) {
     {1,0.917004f,1},{1,1.0905077f,1},{1,1,0.5f},{1,1,2},
     {0.8f,1.2f,1.1f}
   };
-  int sr, q, mode, count = 0;
+  int sr, q, mode, resampler, count = 0;
   size_t c;
   for (sr = 44100; sr <= 48000; sr += 3900)
     for (q = 0; q <= 1; ++q)
       for (c = 0; c < sizeof(cases)/sizeof(cases[0]); ++c)
-        for (mode = 0; mode < 3; ++mode) {
-          run(sr,q,cases[c],mode);
-          ++count;
-        }
+        for (mode = 0; mode < 3; ++mode)
+          for (resampler = SONIC_RESAMPLER_LEGACY; resampler <= SONIC_RESAMPLER_HANN; ++resampler) {
+            run(sr,q,cases[c],mode,resampler);
+            ++count;
+          }
   printf("Quality invariants (%d-bit): %d cases passed.\n", SONIC_SAMPLE_BITS, count);
   return 0;
 }

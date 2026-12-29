@@ -44,6 +44,8 @@ jobs:
           float_core_test.exe || exit /b 1
           cl %CCFLAGS% tests\float_quality_test.c /Fe:float_quality_test.exe /link sonic_static.lib || exit /b 1
           float_quality_test.exe || exit /b 1
+          cl %CCFLAGS% tests\resampler_hann_test.c /Fe:resampler_hann_test.exe /link sonic_static.lib || exit /b 1
+          resampler_hann_test.exe || exit /b 1
           cl %CXXFLAGS% tests\float_api_cpp_test.cpp /Fe:float_api_cpp_test.exe /link sonic_static.lib || exit /b 1
           float_api_cpp_test.exe || exit /b 1
           cl %CCFLAGS% /DSONIC_INTERNAL /c sonic.c /Fo:sonic_internal.obj || exit /b 1

@@ -46,13 +46,15 @@ Stream lifecycle:
   insufficient or processing fails. Prefer streaming for unknown lengths.
 
 The resampler preserves Sonic's original 12-point Hann-windowed sinc FIR,
-601-point lookup grid, linear coefficient interpolation and integer phase
-schedule. The normalized sinc coefficients, coefficient interpolation and
-sample accumulation use double arithmetic in both builds. There is no
+601-point lookup grid and linear coefficient interpolation. The phase
+schedule has 48 fractional bits to avoid integer sample-rate truncation.
+The normalized sinc coefficients, coefficient interpolation and sample
+accumulation use double arithmetic in both builds. There is no
 fixed-point coefficient or PCM scaling in the floating-point resampler.
 The float32 build rounds output samples to float; the float64 build retains
-double precision. Filter length, cutoff, phase schedule and aliasing behavior
-are intentionally not redesigned at this stage.
+double precision. Filter length and cutoff have not been redesigned; the
+current resampling path does not provide adequate anti-alias filtering when
+rate*pitch exceeds unity (see doc/quality-audit-5a.md).
 The Java, lite and experimental implementations have not been ported.
 Static-buffer builds (SONIC_NO_MALLOC) require more memory for wider samples;
 the default arena size is scaled accordingly. Set MAX_MEMORY when necessary
@@ -62,6 +64,10 @@ and float64 core regression tests, including a reference calculation of the
 sinc resampler and stream reset/format changes. Run make test-api (using the
 default core build) for C++ linkage, SONIC_INTERNAL aliases, precision
 mismatch checks and allocation-failure tests (heap and static arena).
+Run make test-quality for exact duration, silence, stereo isolation,
+headroom and sub-PCM16 preservation during active processing. The optional
+Python spectral audit and its limitations are documented in
+doc/quality-audit-5a.md.
 This branch is not a finished release.
 
 Original Sonic README

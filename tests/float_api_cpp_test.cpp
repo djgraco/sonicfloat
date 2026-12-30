@@ -47,6 +47,10 @@ int main() {
   assert(sonicGetResamplerMode(s) == SONIC_RESAMPLER_HQ);
   sonicResetStream(s);
   assert(sonicGetResamplerMode(s) == SONIC_RESAMPLER_HQ);
+  assert(sonicSetResamplerHistoryFrames(s, 768));
+  assert(sonicGetResamplerHistoryFrames(s) == 768);
+  assert(sonicGetResamplerLookahead(s) == 0);
+  assert(sonicGetPendingResamplerFrames(s) == 0);
   assert(sonicGetChordPitch(s) == 0); /* deprecated API still links */
   sonicDestroyStream(s);
   std::printf("C++ API: client=%d library=%d passed.\n", SONIC_SAMPLE_BITS,

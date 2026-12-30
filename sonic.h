@@ -114,6 +114,10 @@ extern "C" {
 #define sonicSetQuality sonicIntSetQuality
 #define sonicGetResamplerMode sonicIntGetResamplerMode
 #define sonicSetResamplerMode sonicIntSetResamplerMode
+#define sonicGetResamplerHistoryFrames sonicIntGetResamplerHistoryFrames
+#define sonicSetResamplerHistoryFrames sonicIntSetResamplerHistoryFrames
+#define sonicGetResamplerLookahead sonicIntGetResamplerLookahead
+#define sonicGetPendingResamplerFrames sonicIntGetPendingResamplerFrames
 #define sonicGetSampleRate sonicIntGetSampleRate
 #define sonicSetSampleRate sonicIntSetSampleRate
 #define sonicGetNumChannels sonicIntGetNumChannels
@@ -291,6 +295,21 @@ void sonicSetQuality(sonicStream stream, int quality);
 #define SONIC_RESAMPLER_HQ 2
 int sonicGetResamplerMode(sonicStream stream);
 int sonicSetResamplerMode(sonicStream stream, int mode);
+/* Optional minimum history reserve for HANN/HQ, in post-stretch input frames.
+   Default 0 retains only current FIR support; set >= ceil(baseRadius *
+   max(1, plannedMaximumRateTimesPitch)) before writing to cover future
+   ratio increases, including from unity. No effect on Legacy. Same segment
+   boundary rules as mode selection; survives reset/format changes. Storage
+   is allocated on demand, not preallocated by the setter. */
+#define SONIC_MAX_RESAMPLER_HISTORY_FRAMES 76800
+int sonicSetResamplerHistoryFrames(sonicStream stream, int frames);
+int sonicGetResamplerHistoryFrames(sonicStream stream);
+/* Nominal future FIR support at the current effective ratio and mode, in
+   post-stretch input frames. Zero for an inactive unity bypass. Not total
+   latency, nor a prediction of the number of input frames before output. */
+int sonicGetResamplerLookahead(sonicStream stream);
+/* Real pending post-stretch input frames; excludes retained past history. */
+int sonicGetPendingResamplerFrames(sonicStream stream);
 /* Get the sample rate of the stream. */
 int sonicGetSampleRate(sonicStream stream);
 /* Set the sample rate, discarding buffered audio on success. For an explicit

@@ -23,6 +23,10 @@
 #define SINC_FILTER_POINTS \
   12 /* I am not able to hear improvement with higher N. */
 #define SINC_TABLE_SIZE 601
+#define RATE_PHASE_ONE (UINT64_C(1) << 48)
+#define RATE_PHASE_MASK (RATE_PHASE_ONE - 1)
+#define HANN_RADIUS 32.0
+#define HQ_RADIUS 192.0
 
 /* Original Hann-windowed sinc kernel, evaluated at the same 50 grid points
    per sample interval (x = k / 50, k = 0..600) as Bill Cox's integer table:
@@ -381,6 +385,8 @@ struct sonicStreamStruct {
   int numPitchSamples;
   int resamplerMode;
   int pitchHistory; /* Already consumed frames retained for the centered FIR. */
+  int resamplerHistoryFrames; /* Optional minimum retained past support. */
+  int centeredActive; /* Stay on the FIR path until segment end, including unity. */
   int minPeriod;
   int maxPeriod;
   int maxRequired;
@@ -453,7 +459,6 @@ void sonicSetPitch(sonicStream stream, float pitch) {
   if (pitch != stream->pitch) {
     if (stream->durationInputFrames != 0) stream->durationVariable = 1;
     stream->pitch = pitch;
-    stream->ratePhase = 0;
   }
 }
 
@@ -468,7 +473,6 @@ void sonicSetRate(sonicStream stream, float rate) {
   if (rate != stream->rate) {
     if (stream->durationInputFrames != 0) stream->durationVariable = 1;
     stream->rate = rate;
-    stream->ratePhase = 0;
   }
 }
 
@@ -501,6 +505,42 @@ int sonicSetResamplerMode(sonicStream stream, int mode) {
       stream->numPitchSamples != 0 || stream->flushing) return 0;
   stream->resamplerMode = mode;
   return 1;
+}
+
+/* An opt-in history reserve avoids retaining the worst-case filter span
+   for every fixed-ratio stream. The setting is a number of frames, not bytes. */
+int sonicGetResamplerHistoryFrames(sonicStream stream) {
+  return stream != NULL ? stream->resamplerHistoryFrames : 0;
+}
+
+int sonicSetResamplerHistoryFrames(sonicStream stream, int frames) {
+  if (stream == NULL || stream->processingFailed || frames < 0 ||
+      frames > SONIC_MAX_RESAMPLER_HISTORY_FRAMES) return 0;
+  if (stream->resamplerHistoryFrames == frames) return 1;
+  if (stream->durationInputFrames != 0 || stream->numInputSamples != 0 ||
+      stream->numPitchSamples != 0 || stream->flushing) return 0;
+  stream->resamplerHistoryFrames = frames;
+  return 1;
+}
+
+static int resamplerNeeded(sonicStream stream, double rate) {
+  return rate != 1.0 || stream->numPitchSamples > stream->pitchHistory ||
+         stream->centeredActive;
+}
+
+int sonicGetResamplerLookahead(sonicStream stream) {
+  double rate, scale;
+  if (stream == NULL) return 0;
+  rate = (double)stream->rate * stream->pitch;
+  if (!resamplerNeeded(stream, rate)) return 0;
+  if (stream->resamplerMode == SONIC_RESAMPLER_LEGACY) return SINC_FILTER_POINTS;
+  scale = rate > 1.0 ? rate : 1.0;
+  return (int)ceil((stream->resamplerMode == SONIC_RESAMPLER_HQ ?
+                    HQ_RADIUS : HANN_RADIUS) * scale);
+}
+
+int sonicGetPendingResamplerFrames(sonicStream stream) {
+  return stream != NULL ? stream->numPitchSamples - stream->pitchHistory : 0;
 }
 
 /* Get the scaling factor of the stream. */
@@ -556,6 +596,7 @@ void sonicResetStream(sonicStream stream) {
   stream->numOutputSamples = 0;
   stream->numPitchSamples = 0;
   stream->pitchHistory = 0;
+  stream->centeredActive = 0;
   stream->remainingInputToCopy = 0;
   stream->inputPlayTime = 0.0f;
   stream->timeError = 0.0f;
@@ -1009,11 +1050,44 @@ int sonicReadUnsignedCharFromStream(sonicStream stream, unsigned char* samples,
   return numSamples;
 }
 
+/* Is phase + count*step at or beyond the real end of the pending buffer?
+   Split the 48-bit fraction to avoid overflow and nonportable 128-bit math.
+   count is bounded by the signed-int frame limit. */
+static int cursorAtEnd(uint64_t phase, uint64_t step, int count, int pending) {
+  const uint64_t mask24 = (UINT64_C(1) << 24) - 1;
+  uint64_t a = (step & mask24) * (uint64_t)count;
+  uint64_t b = ((step >> 24) & mask24) * (uint64_t)count + (a >> 24);
+  uint64_t frac = ((b & mask24) << 24) | (a & mask24);
+  uint64_t whole = (step >> 48) * (uint64_t)count + (b >> 24) +
+                   (phase >> 48) + ((frac + (phase & RATE_PHASE_MASK)) >> 48);
+  return whole >= (uint64_t)pending;
+}
+
+/* Number of scheduled sample centers strictly before the real end.
+   A variable-rate segment cannot use the fixed-ratio duration formula. */
+static int pendingRateOutput(sonicStream stream, double rate, int *count) {
+  uint64_t step = (uint64_t)(rate * (double)RATE_PHASE_ONE + 0.5);
+  int pending = stream->numPitchSamples - stream->pitchHistory;
+  int lo = 0, hi = frameLimit(stream->numChannels) - stream->numOutputSamples;
+  if (!cursorAtEnd(stream->ratePhase, step, hi, pending)) return 0;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (cursorAtEnd(stream->ratePhase, step, mid, pending)) hi = mid;
+    else lo = mid + 1;
+  }
+  *count = lo;
+  return 1;
+}
+
+static int adjustRate(sonicStream stream, double rate, int originalNumOutputSamples);
+static int adjustRateCentered(sonicStream stream, double rate, int originalNumOutputSamples);
+
 /* Force the sonic stream to generate output using whatever data it currently
    has.  No extra delay will be added to the output, but flushing in the middle
    of words could introduce distortion. */
 int sonicFlushStream(sonicStream stream) {
   int maxRequired, remainingSamples, expectedOutputSamples, fixedDuration, originalOutput;
+  int exactPending = 0, pendingCount;
   double speed, rate, target;
   if (stream == NULL || stream->processingFailed) return 0;
   maxRequired = stream->maxRequired;
@@ -1022,11 +1096,17 @@ int sonicFlushStream(sonicStream stream) {
   speed = (double)stream->speed / stream->pitch;
   rate = (double)stream->rate * stream->pitch;
   fixedDuration = fixedDurationActive(stream);
-  if (!fixedDuration && remainingSamples == 0 && stream->numPitchSamples == 0) goto reset;
+  if (!fixedDuration && remainingSamples == 0 &&
+      stream->numPitchSamples == stream->pitchHistory) goto reset;
   if (fixedDuration) {
     target = remainingDuration(stream);
+  } else if (stream->durationVariable && remainingSamples == 0 &&
+             !isSpectrogramStream(stream)) {
+    if (!pendingRateOutput(stream, rate, &pendingCount)) return 0;
+    target = stream->numOutputSamples + pendingCount;
+    exactPending = 1;
   } else {
-    /* Parameter automation still uses the previous approximate contract. */
+    /* With pending time-stretch input, the duration estimate remains approximate. */
     target = stream->numOutputSamples +
              floor((remainingSamples / speed + stream->numPitchSamples -
                     stream->pitchHistory) / rate + 0.5);
@@ -1034,9 +1114,30 @@ int sonicFlushStream(sonicStream stream) {
   if (!(target >= 0.0 && target <= frameLimit(stream->numChannels))) return 0;
   expectedOutputSamples = (int)target;
 
+  /* No time-stretch input remains: flush only the actual resampler queue.
+     Centered FIR uses implicit zero extension; legacy supplies its own
+     lookahead. Do not synthesize a block through time stretching. */
+  if (exactPending && stream->numOutputSamples < expectedOutputSamples) {
+    int ok;
+    stream->flushing = 1;
+    stream->flushLimit = expectedOutputSamples;
+    ok = stream->resamplerMode == SONIC_RESAMPLER_LEGACY ?
+         adjustRate(stream, rate, originalOutput) :
+         adjustRateCentered(stream, rate, originalOutput);
+    stream->flushing = 0;
+    if (!ok) {
+      stream->numOutputSamples = originalOutput;
+      stream->processingFailed = 1;
+      return 0;
+    }
+    if (stream->volume != 1.0f) {
+      scaleSamples(stream->outputBuffer + originalOutput * stream->numChannels,
+                   (stream->numOutputSamples - originalOutput) * stream->numChannels,
+                   stream->volume);
+    }
   /* Supply the original lookahead padding only if more output is necessary.
      The constant-parameter duration counter never includes this padding. */
-  if (stream->numOutputSamples < expectedOutputSamples ||
+  } else if (stream->numOutputSamples < expectedOutputSamples ||
       (isSpectrogramStream(stream) && remainingSamples > 0)) {
     if (!enlargeInputBufferIfNeeded(stream, 2 * maxRequired)) return 0;
     memset(stream->inputBuffer + remainingSamples * stream->numChannels, 0,
@@ -1055,7 +1156,7 @@ int sonicFlushStream(sonicStream stream) {
   if (stream->numOutputSamples > expectedOutputSamples) {
     stream->numOutputSamples = expectedOutputSamples;
   }
-  if (fixedDuration && stream->numOutputSamples < expectedOutputSamples) {
+  if ((fixedDuration || exactPending) && stream->numOutputSamples < expectedOutputSamples) {
     stream->numOutputSamples = originalOutput;
     stream->processingFailed = 1;
     return 0;
@@ -1067,6 +1168,7 @@ reset:
   stream->timeError = 0.0f;
   stream->numPitchSamples = 0;
   stream->pitchHistory = 0;
+  stream->centeredActive = 0;
   stream->ratePhase = 0;
   stream->overlapMode = 0;
   stream->overlapRemainder = 0.5;
@@ -1250,6 +1352,28 @@ static int moveNewSamplesToPitchBuffer(sonicStream stream,
   return 1;
 }
 
+/* While centered filtering is bypassed, remember only the most recent
+   unscaled frames, without delaying or modifying the unity output. */
+static int rememberUnityHistory(sonicStream stream, int originalNumOutputSamples) {
+  int limit = stream->resamplerHistoryFrames;
+  int added = stream->numOutputSamples - originalNumOutputSamples;
+  int keepNew = added < limit ? added : limit;
+  int keepOld = stream->pitchHistory < limit - keepNew ?
+                stream->pitchHistory : limit - keepNew;
+  int channels = stream->numChannels;
+  if (keepNew == 0) return 1;
+  if (!enlargeBuffer(&stream->pitchBuffer, &stream->pitchBufferSize,
+                     keepOld, keepNew, channels)) return 0;
+  memmove(stream->pitchBuffer,
+          stream->pitchBuffer + (stream->pitchHistory - keepOld) * channels,
+          (size_t)keepOld * channels * sizeof(sonicSample));
+  memcpy(stream->pitchBuffer + keepOld * channels,
+         stream->outputBuffer + (stream->numOutputSamples - keepNew) * channels,
+         (size_t)keepNew * channels * sizeof(sonicSample));
+  stream->numPitchSamples = stream->pitchHistory = keepOld + keepNew;
+  return 1;
+}
+
 /* Remove processed samples from the pitch buffer. */
 static void removePitchSamples(sonicStream stream, int numSamples) {
   int numChannels = stream->numChannels;
@@ -1269,8 +1393,6 @@ static void removePitchSamples(sonicStream stream, int numSamples) {
 /* Resampling phase in input frames. 48 fractional bits allow precise
    rate*pitch for the entire supported range, independent of sample rate.
    The 12-tap Hann-windowed sinc kernel and table remain unchanged. */
-#define RATE_PHASE_ONE (UINT64_C(1) << 48)
-#define RATE_PHASE_MASK (RATE_PHASE_ONE - 1)
 
 static sonicSample interpolate(const sonicSample* in, int channels,
                                int phaseIndex, double fraction) {
@@ -1339,7 +1461,6 @@ static int adjustRate(sonicStream stream, double rate,
    The sin/cos recurrence avoids two transcendental evaluations per tap.
    No coefficient table, PCM scaling, per-kernel allocation or mutable
    global state. The existing pitch buffer retains the required history. */
-#define HANN_RADIUS 32.0
 #define HANN_PI 3.14159265358979323846264338327950288
 
 static void hannInterpolate(sonicStream stream, int position, double fraction,
@@ -1381,7 +1502,6 @@ static void hannInterpolate(sonicStream stream, int position, double fraction,
    table of I0(14*sqrt(1-x*x))/I0(14), sampled at x=k/1024, plus one
    analytic guard point for four-point cubic interpolation.
    Generated by tests/generate_kaiser_window.py. */
-#define HQ_RADIUS 192.0
 #define HQ_CUTOFF 0.975
 #define KAISER_GRID 1024
 static const double kaiserWindow[KAISER_GRID + 2] = {
@@ -1711,6 +1831,7 @@ static int adjustRateCentered(sonicStream stream, double rate,
   if (!(scaledStep >= 1.0 && scaledStep < (double)(UINT64_MAX - RATE_PHASE_ONE))) return 0;
   step = (uint64_t)(scaledStep + 0.5);
   if (!moveNewSamplesToPitchBuffer(stream, originalNumOutputSamples)) return 0;
+  stream->centeredActive = 1;
   end = stream->numPitchSamples - (stream->flushing ? 0 : half);
 
   for (position = stream->pitchHistory; position < end; ++position) {
@@ -1731,9 +1852,9 @@ static int adjustRateCentered(sonicStream stream, double rate,
     }
     stream->ratePhase -= RATE_PHASE_ONE;
   }
-  /* A ratio change may request more history than previously retained.
-     Missing past samples are zero-extended. Smooth dynamic transitions
-     (including phase continuity) are deliberately a separate task. */
+  /* Preserve the current filter support and any configured additional
+     reserve for future ratio increases. Missing past is zero-extended. */
+  if (stream->resamplerHistoryFrames > half) half = stream->resamplerHistoryFrames;
   keep = position < half ? position : half;
   removePitchSamples(stream, position - keep);
   stream->pitchHistory = keep;
@@ -1910,7 +2031,7 @@ static int processStreamInput(sonicStream stream) {
   if (!(localSpeed > 0.0f && localSpeed <= FLT_MAX)) goto failed;
   if (stream->flushing && !isSpectrogramStream(stream)) {
     double needed = stream->flushLimit - originalNumOutputSamples;
-    if (rate != 1.0 || stream->numPitchSamples != 0) {
+    if (resamplerNeeded(stream, rate)) {
       needed = ceil(needed * rate + (double)stream->ratePhase / (double)RATE_PHASE_ONE) +
                (stream->resamplerMode == SONIC_RESAMPLER_LEGACY ? SINC_FILTER_POINTS : 0) -
                (stream->numPitchSamples - stream->pitchHistory);
@@ -1928,10 +2049,13 @@ static int processStreamInput(sonicStream stream) {
   /* If a resampled segment still has pending pitch samples, keep them in
      order even when the effective rate changes back to unity. This retains
      the FIR path until flush/reset rather than stranding the old queue. */
-  if (rate != 1.0f || stream->numPitchSamples != 0) {
+  if (resamplerNeeded(stream, rate)) {
     if (stream->resamplerMode != SONIC_RESAMPLER_LEGACY) {
       if (!adjustRateCentered(stream, rate, originalNumOutputSamples)) goto failed;
     } else if (!adjustRate(stream, rate, originalNumOutputSamples)) goto failed;
+  } else if (stream->resamplerMode != SONIC_RESAMPLER_LEGACY &&
+             stream->resamplerHistoryFrames > 0) {
+    if (!rememberUnityHistory(stream, originalNumOutputSamples)) goto failed;
   }
   if (stream->volume != 1.0f) {
     /* Adjust output volume. */

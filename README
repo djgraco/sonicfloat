@@ -83,6 +83,9 @@ The optional
 Python spectral audit and its limitations are documented in
 doc/quality-audit-5a.md. The measured legacy resampler response, aliasing,
 imaging and phase behavior are documented in doc/resampler-audit-5b1.md.
+The extended objective comparison with libsoxr VHQ and VHQ95, including
+reproducible scripts and methodological limits, is in
+doc/resampler-extended-5b4.md.
 This branch is not a finished release.
 
 Original Sonic README

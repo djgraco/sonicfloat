@@ -104,6 +104,11 @@ doc/resampler-extended-5b4.md. Run make test-dynamic for phase continuity,
 retained history and variable-rate flush; see doc/resampler-dynamic-5c1.md.
 Run make test-duration for variable tempo and timing/queue queries; see
 doc/duration-dynamic-5c2a.md.
+Run make test-memory for test-only heap allocation tracking, injected
+allocation failures and a deliberate negative control. The Linux CI
+runs ASan, LSan (detect_leaks=1) and UBSan before the Windows matrix;
+Windows also runs the allocation tracker for x86/x64 and float32/64.
+See doc/memory-validation.md for coverage and limitations.
 This branch is not a finished release.
 
 Original Sonic README

@@ -3,21 +3,23 @@ name: Windows validation
 on:
   push:
     branches: [floating-point]
-    paths:
-      - 'sonic.c'
-      - 'sonic.h'
-      - 'tests/**'
-      - '.github/workflows/windows-validation.yml'
+  pull_request:
+    branches: [floating-point]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  sanitizers:
+    name: Check memory safety on Linux
+    uses: ./.github/workflows/sanitizers.yml
+
   msvc:
+    needs: sanitizers
     name: MSVC ${{ matrix.arch }} / float${{ matrix.bits }}
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -66,3 +68,26 @@ jobs:
             cl /nologo /O2 /W3 /MT /TP /EHsc /std:c++14 /DSONIC_SAMPLE_BITS=32 /DEXPECT_SAMPLE_BITS=64 /I. tests\float_api_cpp_test.cpp /Fe:float_api_mixed_test.exe /link sonic_static.lib || exit /b 1
             float_api_mixed_test.exe || exit /b 1
           )
+
+      - name: Track heap allocations and verify failure paths
+        shell: cmd
+        run: |
+          @echo off
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%i"
+          if not defined VS_DIR exit /b 1
+          call "%VS_DIR%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }} || exit /b 1
+          set "CCFLAGS=/nologo /O2 /W3 /MT /TC /std:c11 /fp:precise /D_CRT_SECURE_NO_WARNINGS /DSONIC_SAMPLE_BITS=${{ matrix.bits }} /I."
+          cl %CCFLAGS% /FItests\heap_hooks.h /c sonic.c /Fo:sonic_heap.obj || exit /b 1
+          cl %CCFLAGS% /c tests\heap_tracker.c /Fo:sonic_heap_tracker.obj || exit /b 1
+          for %%t in (float_core_test float_quality_test resampler_hann_test resampler_hq_test resampler_dynamic_test duration_dynamic_test heap_lifecycle_test) do (
+            echo Tracked heap: %%t
+            cl %CCFLAGS% tests\%%t.c /Fe:%%t_heap.exe /link sonic_heap.obj sonic_heap_tracker.obj || exit /b 1
+            %%t_heap.exe || exit /b 1
+          )
+          echo Negative control: intentional test-only leak must fail with exit 23
+          heap_lifecycle_test_heap.exe --intentional-leak > heap_negative.log 2>&1
+          if not "%ERRORLEVEL%"=="23" (
+            type heap_negative.log
+            exit /b 1
+          )
+          findstr /C:"outstanding=1 leaked_bytes=37" heap_negative.log || exit /b 1

@@ -1,0 +1,34 @@
+name: Sanitizers
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  memory:
+    name: ASan, LSan and UBSan / float32 and float64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Compile and run tests with leak detection enabled
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          LSAN_OPTIONS: exitcode=23
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -euo pipefail
+          gcc --version
+          flags="-O1 -g -Wall -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fno-pie -no-pie"
+          make -B test SAMPLE_BITS=32 CFLAGS="$flags" CXXFLAGS="$flags"
+          make -B test SAMPLE_BITS=64 CFLAGS="$flags" CXXFLAGS="$flags"
+          make test-float test-quality test-api test-resampler test-dynamic test-duration test-memory CFLAGS="$flags" CXXFLAGS="$flags"

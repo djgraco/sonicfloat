@@ -147,7 +147,7 @@ uninstall:
 	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_NAME)
 
 clean:
-	rm -f *.o sonic sonic_lite sonic_experimental $(LIB_NAME)* libsonic.a libsonic_internal.a test.wav sonic_unit_test sonic_float_test32 sonic_float_test64 sonic_float_quality_test32 sonic_float_quality_test64 sonic_float_api_test* sonic_float_alloc_test* sonic_resampler_hann_test32 sonic_resampler_hann_test64 sonic_resampler_hq_test32 sonic_resampler_hq_test64 sonic_resampler_dynamic_test32 sonic_resampler_dynamic_test64 sonic_duration_dynamic_test32 sonic_duration_dynamic_test64
+	rm -f *.o sonic sonic_lite sonic_experimental $(LIB_NAME)* libsonic.a libsonic_internal.a test.wav sonic_unit_test sonic_float_test32 sonic_float_test64 sonic_float_quality_test32 sonic_float_quality_test64 sonic_float_api_test* sonic_float_alloc_test* sonic_resampler_hann_test32 sonic_resampler_hann_test64 sonic_resampler_hq_test32 sonic_resampler_hq_test64 sonic_resampler_dynamic_test32 sonic_resampler_dynamic_test64 sonic_duration_dynamic_test32 sonic_duration_dynamic_test64 sonic_heap_*.o sonic_heap_*.test sonic_heap_*-negative.log
 
 check:
 	./sonic -s 2.0 ./samples/talking.wav ./test.wav
@@ -221,6 +221,23 @@ test-api:
 	done
 	$(CXX) $(CXXFLAGS) -std=c++11 -DSONIC_SAMPLE_BITS=32 -DEXPECT_SAMPLE_BITS=64 -I. tests/float_api_cpp_test.cpp sonic_float_api_64.o -lm -o sonic_float_api_test_mixed
 	./sonic_float_api_test_mixed
+
+# Test-only heap wrappers and a negative control that MUST fail (exit 23).
+# The wrappers are not linked into the production library. Run with the
+# default heap-enabled core; the bounded static arena has separate tests.
+.PHONY: test-memory
+test-memory:
+	set -e; for bits in 32 64; do \
+	  $(CC) $(filter-out -DSONIC_SAMPLE_BITS=% -DSONIC_NO_MALLOC -DSONIC_MAX_MEMORY=%,$(CPPFLAGS)) $(filter-out -ansi -DSONIC_NO_MALLOC -DSONIC_MAX_MEMORY=%,$(CFLAGS)) -std=c99 -DSONIC_SAMPLE_BITS=$$bits -include tests/heap_hooks.h -c sonic.c -o sonic_heap_$$bits.o; \
+	  $(CC) $(filter-out -ansi,$(CFLAGS)) -std=c99 -c tests/heap_tracker.c -o sonic_heap_tracker_$$bits.o; \
+	  for suite in float_core_test float_quality_test resampler_hann_test resampler_hq_test resampler_dynamic_test duration_dynamic_test heap_lifecycle_test; do \
+	    printf '\nTracked float%s: %s\n' $$bits $$suite; \
+	    $(CC) $(filter-out -ansi -DSONIC_NO_MALLOC -DSONIC_MAX_MEMORY=%,$(CFLAGS)) -std=c99 -DSONIC_SAMPLE_BITS=$$bits -I. tests/$$suite.c sonic_heap_$$bits.o sonic_heap_tracker_$$bits.o -lm -o sonic_heap_$$bits-$$suite.test; \
+	    ./sonic_heap_$$bits-$$suite.test; \
+	  done; \
+	  rc=0; ./sonic_heap_$$bits-heap_lifecycle_test.test --intentional-leak > sonic_heap_$$bits-negative.log 2>&1 || rc=$$?; \
+	  test "$$rc" = 23; grep 'outstanding=1 leaked_bytes=37' sonic_heap_$$bits-negative.log; \
+	done
 
 coverage:
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -fprofile-arcs -ftest-coverage -o sonic_coverage tests/runtests.c tests/sonic_api_test.c tests/input_clamping_test.c tests/genwave.c sonic.c -lm

@@ -370,7 +370,11 @@ struct sonicStreamStruct {
   double overlapRemainder; /* Fractional overlap frames, carried across writes. */
   int overlapMode; /* -1 slow outer regime, 1 fast outer regime, 0 ordinary. */
   uint64_t durationInputFrames; /* Actual input, never synthetic flush padding. */
-  uint64_t durationReadFrames;  /* Current fixed-parameter segment only. */
+  uint64_t durationReadFrames;  /* Real frames read from the current segment. */
+  double durationExpected; /* Sum of per-write requested output frames. */
+  double durationCompensation; /* Kahan summation compensation. */
+  double durationRate; /* Effective resampling ratio of first real write. */
+  int durationRateChanged; /* A different FIR clock was applied in this segment. */
   int durationPrefix; /* Already finalized frames from an earlier segment. */
   int durationVariable; /* Changed speed, pitch or rate since segment start. */
   int flushing;
@@ -605,6 +609,10 @@ void sonicResetStream(sonicStream stream) {
   stream->overlapRemainder = 0.5;
   stream->durationInputFrames = 0;
   stream->durationReadFrames = 0;
+  stream->durationExpected = 0.0;
+  stream->durationCompensation = 0.0;
+  stream->durationRate = 0.0;
+  stream->durationRateChanged = 0;
   stream->durationPrefix = 0;
   stream->durationVariable = 0;
   stream->flushing = 0;
@@ -700,6 +708,10 @@ sonicStream sonicCreateStream(int sampleRate, int numChannels) {
   stream->overlapRemainder = 0.5;
   stream->durationInputFrames = 0;
   stream->durationReadFrames = 0;
+  stream->durationExpected = 0.0;
+  stream->durationCompensation = 0.0;
+  stream->durationRate = 0.0;
+  stream->durationRateChanged = 0;
   stream->durationPrefix = 0;
   stream->durationVariable = 0;
   stream->flushing = 0;
@@ -920,13 +932,26 @@ static int fixedDurationActive(sonicStream stream) {
          !isSpectrogramStream(stream);
 }
 
-/* For an unchanging segment, the requested duration is the real input
-   count divided by speed*rate. Pitch alone must not change duration. The
-   rounded target is evaluated from the cumulative counter, not per block.
-   Earlier flushed-but-unread frames are kept separately. */
+/* A constant FIR clock permits a rounded cumulative duration target even
+   with variable stretch. A changed clock processes already queued input at
+   the new ratio; summing per-write output durations would not describe that
+   schedule. Preserve the fixed arithmetic for the existing fixed path. */
+static int durationTargetActive(sonicStream stream) {
+  return stream->durationInputFrames != 0 && !stream->durationRateChanged &&
+         !isSpectrogramStream(stream);
+}
+
+static void observeDurationRate(sonicStream stream, double rate) {
+  if (stream->durationInputFrames != 0 && rate != stream->durationRate)
+    stream->durationRateChanged = 1;
+}
+
+/* Earlier flushed-but-unread frames are kept separately. */
 static double remainingDuration(sonicStream stream) {
-  double target = floor((double)stream->durationInputFrames /
-                        ((double)stream->speed * stream->rate) + 0.5);
+  double target = floor((fixedDurationActive(stream) ?
+                         (double)stream->durationInputFrames /
+                         ((double)stream->speed * stream->rate) :
+                         stream->durationExpected) + 0.5);
   double remaining = target - (double)stream->durationReadFrames;
   if (remaining < 0.0) remaining = 0.0;
   return remaining + stream->durationPrefix;
@@ -934,7 +959,7 @@ static double remainingDuration(sonicStream stream) {
 
 static int availableOutput(sonicStream stream) {
   int available = stream->numOutputSamples;
-  if (fixedDurationActive(stream)) {
+  if (durationTargetActive(stream)) {
     double remaining = remainingDuration(stream);
     if (remaining < available) available = (int)remaining;
   }
@@ -962,11 +987,11 @@ static void removeOutputSamples(sonicStream stream, int numSamples) {
             (size_t)remainingSamples * sizeof(sonicSample) * stream->numChannels);
   }
   stream->numOutputSamples = remainingSamples;
-  if (fixedDurationActive(stream)) {
+  if (stream->durationInputFrames != 0 && !isSpectrogramStream(stream)) {
     int fromPrefix = numSamples < stream->durationPrefix ? numSamples : stream->durationPrefix;
     stream->durationPrefix -= fromPrefix;
     if ((uint64_t)(numSamples - fromPrefix) > UINT64_MAX - stream->durationReadFrames) {
-      stream->durationVariable = 1;
+      stream->durationVariable = stream->durationRateChanged = 1;
     } else {
       stream->durationReadFrames += (uint64_t)(numSamples - fromPrefix);
     }
@@ -1065,9 +1090,8 @@ static int cursorAtEnd(uint64_t phase, uint64_t step, int count, int pending) {
 
 /* Number of scheduled sample centers strictly before the real end.
    A variable-rate segment cannot use the fixed-ratio duration formula. */
-static int pendingRateOutput(sonicStream stream, double rate, int *count) {
+static int pendingRateOutput(sonicStream stream, double rate, int pending, int *count) {
   uint64_t step = (uint64_t)(rate * (double)RATE_PHASE_ONE + 0.5);
-  int pending = stream->numPitchSamples - stream->pitchHistory;
   int lo = 0, hi = frameLimit(stream->numChannels) - stream->numOutputSamples;
   if (!cursorAtEnd(stream->ratePhase, step, hi, pending)) return 0;
   while (lo < hi) {
@@ -1079,6 +1103,45 @@ static int pendingRateOutput(sonicStream stream, double rate, int *count) {
   return 1;
 }
 
+/* Queue snapshot, not an end-to-end delay for arbitrary future writes.
+   Return -1 when a changing FIR clock and unstretched input prevent an exact
+   prediction, or the count cannot be represented in the audio buffer. */
+int sonicGetRemainingOutputFrames(sonicStream stream) {
+  double rate, target = -1.0;
+  int count, physical;
+  if (stream == NULL || stream->processingFailed || isSpectrogramStream(stream)) return -1;
+  if (stream->durationInputFrames == 0) return stream->numOutputSamples;
+  rate = (double)stream->rate * stream->pitch;
+  if (durationTargetActive(stream) && rate == stream->durationRate)
+    target = remainingDuration(stream);
+  if (!stream->durationVariable || stream->numInputSamples != 0) {
+    return target >= 0.0 && target <= frameLimit(stream->numChannels) ? (int)target : -1;
+  }
+  /* For a dynamic segment with no unstretched input, do not predict output
+     beyond the actual pending FIR centers just to meet a duration target. */
+  if (!pendingRateOutput(stream, rate, stream->numPitchSamples - stream->pitchHistory, &count))
+    return -1;
+  physical = stream->numOutputSamples + count;
+  return target >= 0.0 && target < physical ? (int)target : physical;
+}
+
+int sonicGetPendingInputFrames(sonicStream stream) {
+  return stream != NULL ? stream->numInputSamples : 0;
+}
+
+static double bufferedStretchSpeed(sonicStream stream) {
+  if (stream->numInputSamples == 0 || !stream->durationVariable)
+    return (double)stream->speed / stream->pitch;
+  return stream->numInputSamples * stream->samplePeriod / stream->inputPlayTime;
+}
+
+int sonicGetTimeStretchLookahead(sonicStream stream) {
+  double speed;
+  if (stream == NULL) return 0;
+  speed = bufferedStretchSpeed(stream);
+  return speed > 1.00001 || speed < 0.99999 ? stream->maxRequired : 0;
+}
+
 static int adjustRate(sonicStream stream, double rate, int originalNumOutputSamples);
 static int adjustRateCentered(sonicStream stream, double rate, int originalNumOutputSamples);
 
@@ -1086,27 +1149,40 @@ static int adjustRateCentered(sonicStream stream, double rate, int originalNumOu
    has.  No extra delay will be added to the output, but flushing in the middle
    of words could introduce distortion. */
 int sonicFlushStream(sonicStream stream) {
-  int maxRequired, remainingSamples, expectedOutputSamples, fixedDuration, originalOutput;
+  int maxRequired, remainingSamples, expectedOutputSamples, targetActive, originalOutput;
   int exactPending = 0, pendingCount;
   double speed, rate, target;
   if (stream == NULL || stream->processingFailed) return 0;
   maxRequired = stream->maxRequired;
   remainingSamples = stream->numInputSamples;
   originalOutput = stream->numOutputSamples;
-  speed = (double)stream->speed / stream->pitch;
+  speed = isSpectrogramStream(stream) ?
+          (double)stream->speed / stream->pitch : bufferedStretchSpeed(stream);
   rate = (double)stream->rate * stream->pitch;
-  fixedDuration = fixedDurationActive(stream);
-  if (!fixedDuration && remainingSamples == 0 &&
+  targetActive = durationTargetActive(stream) && rate == stream->durationRate;
+  if (!targetActive && remainingSamples == 0 &&
       stream->numPitchSamples == stream->pitchHistory) goto reset;
-  if (fixedDuration) {
-    target = remainingDuration(stream);
-  } else if (stream->durationVariable && remainingSamples == 0 &&
-             !isSpectrogramStream(stream)) {
-    if (!pendingRateOutput(stream, rate, &pendingCount)) return 0;
+  if (stream->durationVariable && remainingSamples == 0 &&
+      !isSpectrogramStream(stream)) {
+    if (!pendingRateOutput(stream, rate, stream->numPitchSamples - stream->pitchHistory, &pendingCount)) return 0;
     target = stream->numOutputSamples + pendingCount;
+    if (targetActive && remainingDuration(stream) < target)
+      target = remainingDuration(stream);
     exactPending = 1;
+  } else if (targetActive) {
+    target = remainingDuration(stream);
+  } else if (stream->durationVariable && !isSpectrogramStream(stream)) {
+    /* Use the actual queued stretch time, rather than relabeling it with
+       the last setter. This is still an estimate of the stretch-domain
+       tail, but its FIR sample centers are counted using the real phase. */
+    double stretch = floor(stream->inputPlayTime / stream->samplePeriod + 0.5);
+    int pending = stream->numPitchSamples - stream->pitchHistory;
+    if (!(stretch >= 0.0 && stretch <= frameLimit(stream->numChannels) - pending))
+      return 0;
+    pending += (int)stretch;
+    if (!pendingRateOutput(stream, rate, pending, &pendingCount)) return 0;
+    target = stream->numOutputSamples + pendingCount;
   } else {
-    /* With pending time-stretch input, the duration estimate remains approximate. */
     target = stream->numOutputSamples +
              floor((remainingSamples / speed + stream->numPitchSamples -
                     stream->pitchHistory) / rate + 0.5);
@@ -1142,7 +1218,12 @@ int sonicFlushStream(sonicStream stream) {
     if (!enlargeInputBufferIfNeeded(stream, 2 * maxRequired)) return 0;
     memset(stream->inputBuffer + remainingSamples * stream->numChannels, 0,
            2 * maxRequired * sizeof(sonicSample) * stream->numChannels);
-    updateNumInputSamples(stream, 2 * maxRequired);
+    if (stream->durationVariable && remainingSamples > 0 && !isSpectrogramStream(stream)) {
+      stream->numInputSamples += 2 * maxRequired;
+      stream->inputPlayTime += 2 * maxRequired * stream->samplePeriod / speed;
+    } else {
+      updateNumInputSamples(stream, 2 * maxRequired);
+    }
     stream->flushing = 1;
     stream->flushLimit = expectedOutputSamples;
     if (!sonicWriteFloatToStream(stream, NULL, 0)) {
@@ -1156,7 +1237,7 @@ int sonicFlushStream(sonicStream stream) {
   if (stream->numOutputSamples > expectedOutputSamples) {
     stream->numOutputSamples = expectedOutputSamples;
   }
-  if ((fixedDuration || exactPending) && stream->numOutputSamples < expectedOutputSamples) {
+  if ((targetActive || exactPending) && stream->numOutputSamples < expectedOutputSamples) {
     stream->numOutputSamples = originalOutput;
     stream->processingFailed = 1;
     return 0;
@@ -1174,6 +1255,10 @@ reset:
   stream->overlapRemainder = 0.5;
   stream->durationInputFrames = 0;
   stream->durationReadFrames = 0;
+  stream->durationExpected = 0.0;
+  stream->durationCompensation = 0.0;
+  stream->durationRate = 0.0;
+  stream->durationRateChanged = 0;
   stream->durationPrefix = 0;
   stream->durationVariable = 0;
   stream->flushing = 0;
@@ -2025,6 +2110,7 @@ static int processStreamInput(sonicStream stream) {
   if (stream->numInputSamples == 0) {
     return 1;
   }
+  observeDurationRate(stream, rate);
   localSpeed = fixedDurationActive(stream) ?
       (double)stream->speed / stream->pitch :
       stream->numInputSamples * stream->samplePeriod / stream->inputPlayTime;
@@ -2077,12 +2163,21 @@ failed:
 
 static int processAcceptedInput(sonicStream stream, int numSamples) {
   if (numSamples > 0) {
-    if (stream->durationInputFrames == 0) stream->durationPrefix = stream->numOutputSamples;
+    double increment, next;
+    if (stream->durationInputFrames == 0) {
+      stream->durationPrefix = stream->numOutputSamples;
+      stream->durationRate = (double)stream->rate * stream->pitch;
+    }
     if ((uint64_t)numSamples > UINT64_MAX - stream->durationInputFrames) {
-      stream->durationVariable = 1;
+      stream->durationVariable = stream->durationRateChanged = 1;
     } else {
       stream->durationInputFrames += (uint64_t)numSamples;
     }
+    increment = numSamples / ((double)stream->speed * stream->rate) -
+                stream->durationCompensation;
+    next = stream->durationExpected + increment;
+    stream->durationCompensation = (next - stream->durationExpected) - increment;
+    stream->durationExpected = next;
   }
   return processStreamInput(stream);
 }

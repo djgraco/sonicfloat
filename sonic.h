@@ -118,6 +118,9 @@ extern "C" {
 #define sonicSetResamplerHistoryFrames sonicIntSetResamplerHistoryFrames
 #define sonicGetResamplerLookahead sonicIntGetResamplerLookahead
 #define sonicGetPendingResamplerFrames sonicIntGetPendingResamplerFrames
+#define sonicGetPendingInputFrames sonicIntGetPendingInputFrames
+#define sonicGetTimeStretchLookahead sonicIntGetTimeStretchLookahead
+#define sonicGetRemainingOutputFrames sonicIntGetRemainingOutputFrames
 #define sonicGetSampleRate sonicIntGetSampleRate
 #define sonicSetSampleRate sonicIntSetSampleRate
 #define sonicGetNumChannels sonicIntGetNumChannels
@@ -243,14 +246,19 @@ int sonicReadUnsignedCharFromStream(sonicStream stream, unsigned char* samples,
    has.  No extra delay will be added to the output, but flushing in the middle
    of words could introduce distortion. Return 0 on failure or a NULL stream,
    otherwise 1. For a segment with fixed speed, pitch and rate, the final
-   frame count is rounded from the real input count / (speed * rate). Output
+   frame count is rounded from the real input count / (speed * rate).
+   If the effective resampler ratio (rate * pitch) remains constant across
+   processing, a variable-tempo segment targets the rounded sum of real
+   frames / (speed * rate) across writes. If its time-stretch buffer is already
+   empty, flush will not generate extra synthetic frames to meet that target;
+   only real pending resampler centers can be emitted. Output
    exceeding the currently earned duration is held until more input arrives
    or the segment is flushed. A successful flush clears the resampler phase
    and duration accounting for the next segment. After changing effective
    rate back to unity, pending resampler samples are processed through the
-   FIR path until flush/reset. Dynamic
-   parameter changes use approximate timing, and are not guaranteed to be
-   sample-exact or click-free. Extreme ratios may produce audible artifacts;
+   FIR path until flush/reset. With a changing effective resampler ratio
+   and pending time-stretch input, duration remains approximate. Dynamic
+   parameter changes are not guaranteed to be sample-exact or click-free. Extreme ratios may produce audible artifacts;
    accurate length is not a guarantee of perceptual quality. */
 int sonicFlushStream(sonicStream stream);
 /* Return the number of frames currently available for reading. */
@@ -310,6 +318,19 @@ int sonicGetResamplerHistoryFrames(sonicStream stream);
 int sonicGetResamplerLookahead(sonicStream stream);
 /* Real pending post-stretch input frames; excludes retained past history. */
 int sonicGetPendingResamplerFrames(sonicStream stream);
+/* Original input frames queued for time stretching, in the input domain. */
+int sonicGetPendingInputFrames(sonicStream stream);
+/* Nominal analysis window in original input frames at the queued stretch
+   speed (or current setting if empty); zero for unity bypass. Not total latency. */
+int sonicGetTimeStretchLookahead(sonicStream stream);
+/* Number of output frames remaining to read after a successful flush with no
+   further input or parameter changes, including already available output.
+   Predictable for a constant effective FIR ratio (subject to successful DSP)
+   and for a variable FIR ratio with no unstretched input. A dynamic segment
+   with empty time-stretch input reports only real pending output, even if
+   the ideal duration is longer. Returns -1 if not predictable or if invalid,
+   failed, analysis-only or too large. Does not perform DSP. */
+int sonicGetRemainingOutputFrames(sonicStream stream);
 /* Get the sample rate of the stream. */
 int sonicGetSampleRate(sonicStream stream);
 /* Set the sample rate, discarding buffered audio on success. For an explicit

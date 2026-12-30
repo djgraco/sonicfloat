@@ -67,9 +67,16 @@ input for planned ratio increases (including transitions from unity).
 The default retains only the current centered filter support; history
 storage grows on demand. A variable-rate flush with no pending time-stretch
 input emits exactly the scheduled sample centers preceding the real end.
-Input-time parameter scheduling, coefficient-change smoothing and duration
-with pending time-stretch input remain experimental. The new lookahead and
-pending-frame queries describe the resampler domain, not total DSP latency.
+Variable tempo with a constant effective FIR ratio targets the rounded sum
+of per-write durations. A dynamic flush with no time-stretch input left
+drains only real pending FIR centers, even if the ideal duration is longer.
+When the effective FIR ratio changes and stretch input remains, the tail
+estimate uses its accumulated play time and the existing phase clock.
+sonicGetPendingInputFrames, sonicGetTimeStretchLookahead and
+sonicGetRemainingOutputFrames supplement the resampler-domain queries;
+none alone describes the latency for every input and parameter schedule.
+Input-time parameter scheduling, endpoint quality, coefficient-change
+smoothing and exact duration with a changing FIR ratio remain experimental.
 All modes use a 48-fractional-bit phase schedule, double
 coefficients/accumulation and native float32 or float64 samples without PCM
 scaling. See doc/resampler-hann-5b2.md and doc/resampler-hq-5b3.md for
@@ -95,6 +102,8 @@ The extended objective comparison with libsoxr VHQ and VHQ95, including
 reproducible scripts and methodological limits, is in
 doc/resampler-extended-5b4.md. Run make test-dynamic for phase continuity,
 retained history and variable-rate flush; see doc/resampler-dynamic-5c1.md.
+Run make test-duration for variable tempo and timing/queue queries; see
+doc/duration-dynamic-5c2a.md.
 This branch is not a finished release.
 
 Original Sonic README

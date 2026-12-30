@@ -147,7 +147,7 @@ uninstall:
 	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_NAME)
 
 clean:
-	rm -f *.o sonic sonic_lite sonic_experimental $(LIB_NAME)* libsonic.a libsonic_internal.a test.wav sonic_unit_test sonic_float_test32 sonic_float_test64 sonic_float_quality_test32 sonic_float_quality_test64 sonic_float_api_test* sonic_float_alloc_test* sonic_resampler_hann_test32 sonic_resampler_hann_test64 sonic_resampler_hq_test32 sonic_resampler_hq_test64 sonic_resampler_dynamic_test32 sonic_resampler_dynamic_test64
+	rm -f *.o sonic sonic_lite sonic_experimental $(LIB_NAME)* libsonic.a libsonic_internal.a test.wav sonic_unit_test sonic_float_test32 sonic_float_test64 sonic_float_quality_test32 sonic_float_quality_test64 sonic_float_api_test* sonic_float_alloc_test* sonic_resampler_hann_test32 sonic_resampler_hann_test64 sonic_resampler_hq_test32 sonic_resampler_hq_test64 sonic_resampler_dynamic_test32 sonic_resampler_dynamic_test64 sonic_duration_dynamic_test32 sonic_duration_dynamic_test64
 
 check:
 	./sonic -s 2.0 ./samples/talking.wav ./test.wav
@@ -193,6 +193,14 @@ test-dynamic:
 	./sonic_resampler_dynamic_test32
 	$(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=64 -I. -o sonic_resampler_dynamic_test64 tests/resampler_dynamic_test.c sonic.c -lm $(EXTRA_SRC) $(FFTLIB)
 	./sonic_resampler_dynamic_test64
+
+# Variable tempo accounting, flush boundaries and timing queries.
+.PHONY: test-duration
+test-duration:
+	$(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=32 -I. -o sonic_duration_dynamic_test32 tests/duration_dynamic_test.c sonic.c -lm $(EXTRA_SRC) $(FFTLIB)
+	./sonic_duration_dynamic_test32
+	$(CC) $(filter-out -DSONIC_SAMPLE_BITS=%,$(CPPFLAGS)) $(CFLAGS) -DSONIC_SAMPLE_BITS=64 -I. -o sonic_duration_dynamic_test64 tests/duration_dynamic_test.c sonic.c -lm $(EXTRA_SRC) $(FFTLIB)
+	./sonic_duration_dynamic_test64
 
 # C++ clients, the SONIC_INTERNAL shim, and failure-atomic reconfiguration.
 # The static-arena test uses a bounded memory budget to force allocation failure.

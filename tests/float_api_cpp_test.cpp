@@ -51,6 +51,9 @@ int main() {
   assert(sonicGetResamplerHistoryFrames(s) == 768);
   assert(sonicGetResamplerLookahead(s) == 0);
   assert(sonicGetPendingResamplerFrames(s) == 0);
+  assert(sonicGetPendingInputFrames(s) == 0);
+  assert(sonicGetTimeStretchLookahead(s) == 0);
+  assert(sonicGetRemainingOutputFrames(s) == 0);
   assert(sonicGetChordPitch(s) == 0); /* deprecated API still links */
   sonicDestroyStream(s);
   std::printf("C++ API: client=%d library=%d passed.\n", SONIC_SAMPLE_BITS,

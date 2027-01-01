@@ -49,6 +49,10 @@ int main() {
   assert(sonicGetResamplerMode(s) == SONIC_RESAMPLER_HQ);
   assert(sonicSetResamplerHistoryFrames(s, 768));
   assert(sonicGetResamplerHistoryFrames(s) == 768);
+  assert(sonicGetResamplerSmoothingFrames(s) == 0);
+  assert(sonicSetResamplerSmoothingFrames(s, 240));
+  sonicResetStream(s);
+  assert(sonicGetResamplerSmoothingFrames(s) == 240);
   assert(sonicGetResamplerLookahead(s) == 0);
   assert(sonicGetPendingResamplerFrames(s) == 0);
   assert(sonicGetPendingInputFrames(s) == 0);

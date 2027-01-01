@@ -393,6 +393,9 @@ struct sonicStreamStruct {
   int resamplerMode;
   int pitchHistory; /* Already consumed frames retained for the centered FIR. */
   int resamplerHistoryFrames; /* Optional minimum retained past support. */
+  int resamplerSmoothingFrames; /* Opt-in cutoff release, in output frames. */
+  int smoothingRemaining;
+  double smoothingCutoff, smoothingFrom, smoothingTarget;
   int centeredActive; /* Stay on the FIR path until segment end, including unity. */
   int minPeriod;
   int maxPeriod;
@@ -530,6 +533,54 @@ int sonicSetResamplerHistoryFrames(sonicStream stream, int frames) {
   return 1;
 }
 
+/* Only bandwidth release is smoothed: closing the anti-alias filter must
+   remain immediate. Change this setting only at segment boundaries. */
+int sonicGetResamplerSmoothingFrames(sonicStream stream) {
+  return stream != NULL ? stream->resamplerSmoothingFrames : 0;
+}
+
+int sonicSetResamplerSmoothingFrames(sonicStream stream, int frames) {
+  if (stream == NULL || stream->processingFailed || frames < 0 ||
+      frames > SONIC_MAX_RESAMPLER_SMOOTHING_FRAMES) return 0;
+  if (stream->resamplerSmoothingFrames == frames) return 1;
+  if (stream->durationInputFrames != 0 || stream->numInputSamples != 0 ||
+      stream->numPitchSamples != 0 || stream->flushing) return 0;
+  stream->resamplerSmoothingFrames = frames;
+  return 1;
+}
+
+static void clearResamplerSmoothing(sonicStream stream) {
+  stream->smoothingRemaining = 0;
+  stream->smoothingCutoff = stream->smoothingFrom = stream->smoothingTarget = 0.0;
+}
+
+/* Called only when an output center is actually emitted. This avoids
+   restarting or advancing a transition on a setter or a short write with
+   no output. Retarget from the last emitted cutoff, not the old target. */
+static double releasedResamplerCutoff(sonicStream stream, double target) {
+  if (target != stream->smoothingTarget) {
+    stream->smoothingTarget = target;
+    if (stream->smoothingCutoff == 0.0 || target <= stream->smoothingCutoff) {
+      stream->smoothingCutoff = target;
+      stream->smoothingRemaining = 0;
+    } else {
+      stream->smoothingFrom = stream->smoothingCutoff;
+      stream->smoothingRemaining = stream->resamplerSmoothingFrames;
+    }
+  }
+  if (stream->smoothingRemaining > 0) {
+    double t;
+    --stream->smoothingRemaining;
+    if (stream->smoothingRemaining == 0) stream->smoothingCutoff = target;
+    else {
+      t = 1.0 - (double)stream->smoothingRemaining / stream->resamplerSmoothingFrames;
+      stream->smoothingCutoff = stream->smoothingFrom +
+          (target - stream->smoothingFrom) * t * t * (3.0 - 2.0 * t);
+    }
+  }
+  return stream->smoothingCutoff;
+}
+
 static int resamplerNeeded(sonicStream stream, double rate) {
   return rate != 1.0 || stream->numPitchSamples > stream->pitchHistory ||
          stream->centeredActive;
@@ -609,6 +660,7 @@ void sonicResetStream(sonicStream stream) {
   stream->timeError = 0.0f;
   stream->stretchFrameError = 0.0;
   stream->ratePhase = 0;
+  clearResamplerSmoothing(stream);
   stream->overlapMode = 0;
   stream->overlapRemainder = 0.5;
   stream->durationInputFrames = 0;
@@ -709,6 +761,7 @@ sonicStream sonicCreateStream(int sampleRate, int numChannels) {
   stream->volume = 1.0f;
   stream->rate = 1.0f;
   stream->ratePhase = 0;
+  clearResamplerSmoothing(stream);
   stream->overlapMode = 0;
   stream->overlapRemainder = 0.5;
   stream->durationInputFrames = 0;
@@ -1315,6 +1368,7 @@ reset:
   stream->pitchHistory = 0;
   stream->centeredActive = 0;
   stream->ratePhase = 0;
+  clearResamplerSmoothing(stream);
   stream->overlapMode = 0;
   stream->overlapRemainder = 0.5;
   stream->durationInputFrames = 0;
@@ -2037,15 +2091,26 @@ static int adjustRateCentered(sonicStream stream, double rate,
   for (position = stream->pitchHistory; position < end; ++position) {
     while (stream->ratePhase < RATE_PHASE_ONE) {
       double fraction = (double)stream->ratePhase / (double)RATE_PHASE_ONE;
+      double frameCutoff = cutoff, frameSincSin = sincSin, frameSincCos = sincCos;
       sonicSample *out;
       if (stream->flushing && stream->numOutputSamples >= stream->flushLimit) return 1;
       if (!enlargeOutputBufferIfNeeded(stream, 1)) return 0;
       out = stream->outputBuffer + stream->numOutputSamples * channels;
+      /* Keep the same radius, sample center and step as the ordinary FIR.
+         A narrower temporary cutoff requires no additional lookahead. */
+      if (stream->resamplerSmoothingFrames) {
+        frameCutoff = releasedResamplerCutoff(stream, cutoff);
+        if (frameCutoff != cutoff) {
+          frameSincSin = sin(HANN_PI * frameCutoff);
+          frameSincCos = cos(HANN_PI * frameCutoff);
+        }
+      }
       if (hq) {
-        hqInterpolate(stream, position, fraction, radius, cutoff, sincSin, sincCos, out);
+        hqInterpolate(stream, position, fraction, radius, frameCutoff,
+                      frameSincSin, frameSincCos, out);
       } else {
-        hannInterpolate(stream, position, fraction, radius, cutoff,
-                        sincSin, sincCos, winSin, winCos, out);
+        hannInterpolate(stream, position, fraction, radius, frameCutoff,
+                        frameSincSin, frameSincCos, winSin, winCos, out);
       }
       stream->ratePhase += step;
       stream->numOutputSamples++;

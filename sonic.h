@@ -115,6 +115,8 @@ extern "C" {
 #define sonicGetResamplerMode sonicIntGetResamplerMode
 #define sonicSetResamplerMode sonicIntSetResamplerMode
 #define sonicGetResamplerHistoryFrames sonicIntGetResamplerHistoryFrames
+#define sonicSetResamplerSmoothingFrames sonicIntSetResamplerSmoothingFrames
+#define sonicGetResamplerSmoothingFrames sonicIntGetResamplerSmoothingFrames
 #define sonicSetResamplerHistoryFrames sonicIntSetResamplerHistoryFrames
 #define sonicGetResamplerLookahead sonicIntGetResamplerLookahead
 #define sonicGetPendingResamplerFrames sonicIntGetPendingResamplerFrames
@@ -316,6 +318,17 @@ int sonicSetResamplerMode(sonicStream stream, int mode);
 #define SONIC_MAX_RESAMPLER_HISTORY_FRAMES 76800
 int sonicSetResamplerHistoryFrames(sonicStream stream, int frames);
 int sonicGetResamplerHistoryFrames(sonicStream stream);
+/* Opt-in bandwidth release in HANN/HQ, in emitted output frames. Default 0
+   leaves the existing FIR unchanged; 1 is an immediate transition. When the
+   requested low-pass cutoff rises, interpolate its value with a smoothstep
+   ramp; a lower cutoff takes effect immediately to avoid deliberately
+   widening the anti-alias filter. Radius, latency, phase step and duration
+   are unchanged. This does not ramp speed/pitch/rate or guarantee click-free
+   transitions. No effect on Legacy. Same segment-boundary rules as mode
+   selection; survives reset/format changes. No additional buffer allocation. */
+#define SONIC_MAX_RESAMPLER_SMOOTHING_FRAMES 65536
+int sonicSetResamplerSmoothingFrames(sonicStream stream, int frames);
+int sonicGetResamplerSmoothingFrames(sonicStream stream);
 /* Nominal future FIR support at the current effective ratio and mode, in
    post-stretch input frames. Zero for an inactive unity bypass. Not total
    latency, nor a prediction of the number of input frames before output. */

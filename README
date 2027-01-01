@@ -75,8 +75,14 @@ estimate uses its accumulated play time and the existing phase clock.
 sonicGetPendingInputFrames, sonicGetTimeStretchLookahead and
 sonicGetRemainingOutputFrames supplement the resampler-domain queries;
 none alone describes the latency for every input and parameter schedule.
-Input-time parameter scheduling, endpoint quality, coefficient-change
-smoothing and exact duration with a changing FIR ratio remain experimental.
+Input-time parameter scheduling, endpoint quality and exact duration with a
+changing FIR ratio remain experimental. Set sonicSetResamplerSmoothingFrames
+before a segment to opt into bandwidth-release smoothing in Hann/HQ. It
+opens the low-pass cutoff gradually over the specified emitted output frames
+(e.g. 240 frames at 48 kHz), but closes it immediately when required by
+anti-aliasing. Default 0 leaves all kernels unchanged. This does not ramp
+speed, pitch, rate or phase, or add FIR lookahead. See doc/transitions-stage8.md
+for the measured transition trade-offs.
 All modes use a 48-fractional-bit phase schedule, double
 coefficients/accumulation and native float32 or float64 samples without PCM
 scaling. See doc/resampler-hann-5b2.md and doc/resampler-hq-5b3.md for

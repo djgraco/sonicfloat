@@ -23,11 +23,14 @@ static double i0(double x) {
   return sum;
 }
 
-static double reference(const sonicSample *in, int length, double t,
-                        double rate, int mode, int channel) {
+static double default_cutoff(double rate, int mode) {
+  return mode==SONIC_RESAMPLER_HQ?.975/(rate>1?rate:1):(rate>1?.9/rate:1);
+}
+
+static double reference_cutoff(const sonicSample *in, int length, double t,
+                               double rate, int mode, int channel, double cutoff) {
   double scale=rate>1?rate:1;
   double radius=(mode==SONIC_RESAMPLER_HQ?192:32)*scale;
-  double cutoff=mode==SONIC_RESAMPLER_HQ?.975/scale:(rate>1?.9/rate:1);
   double norm=i0(14), sum=0, out=0;
   int k;
   for(k=(int)ceil(t-radius);k<=(int)floor(t+radius);++k) {
@@ -39,6 +42,11 @@ static double reference(const sonicSample *in, int length, double t,
     if(k>=0 && k<length) out+=w*in[k*CHANNELS+channel];
   }
   return out/sum;
+}
+
+static double reference(const sonicSample *in, int length, double t,
+                        double rate, int mode, int channel) {
+  return reference_cutoff(in,length,t,rate,mode,channel,default_cutoff(rate,mode));
 }
 
 static int lookahead(int mode, double rate) {
@@ -166,10 +174,107 @@ static void flush_debt(int mode) {
   sonicDestroyStream(s);
 }
 
+/* Independent absolute-center model with cutoff release. The emitted-frame
+   count, FIR radius, pending frames and forecast must not move at all. */
+#define RELEASE 256
+#define RELEASE_N 5124
+static void release_smoothing(int mode,int viaPitch) {
+  const int blocks[]={2048,41,180,77,9,119,1200,100,950,400};
+  const float rates[]={2,1,1,1.5f,1.5f,.75f,.75f,4,1,1};
+  sonicSample *in=(sonicSample *)malloc(RELEASE_N*CHANNELS*sizeof(*in));
+  sonicSample *out=(sonicSample *)malloc(CAPACITY*CHANNELS*sizeof(*out));
+  sonicStream a=sonicCreateStream(48000,CHANNELS), b=sonicCreateStream(48000,CHANNELS);
+  int i,j,k,used=0,consumed=0,total=0,progress=RELEASE;
+  double center=0,previous=0,target=0,start=0,maxError=0;
+  assert(in && out && a && b);
+  assert(sonicSetResamplerMode(a,mode) && sonicSetResamplerMode(b,mode));
+  assert(sonicSetResamplerHistoryFrames(a,2048) && sonicSetResamplerHistoryFrames(b,2048));
+  assert(sonicSetResamplerSmoothingFrames(b,RELEASE));
+  for(i=0;i<RELEASE_N;++i) {
+    in[i*CHANNELS]=(sonicSample).25;
+    in[i*CHANNELS+1]=(sonicSample)(.21*sin(i*1.9)+.13*cos(i*.37));
+  }
+  for(k=0;k<=10;++k) {
+    double rate=k==10?.5:rates[k], next=default_cutoff(rate,mode),t;
+    int count,expected=0,end,read,forecast;
+    if(viaPitch) {
+      sonicSetSpeed(a,(float)rate);sonicSetPitch(a,(float)rate);
+      sonicSetSpeed(b,(float)rate);sonicSetPitch(b,(float)rate);
+    } else {sonicSetRate(a,(float)rate);sonicSetRate(b,(float)rate);}
+    assert(sonicGetResamplerLookahead(a)==sonicGetResamplerLookahead(b));
+    if(k<10) {
+      assert(sonicWriteNativeToStream(a,in+used*CHANNELS,blocks[k]));
+      assert(sonicWriteNativeToStream(b,in+used*CHANNELS,blocks[k]));
+      used+=blocks[k];end=used-lookahead(mode,rate);
+      if(end<consumed) end=consumed;
+      assert(sonicGetPendingResamplerFrames(a)==sonicGetPendingResamplerFrames(b));
+      assert(sonicGetPendingResamplerFrames(b)==used-end);
+    } else {
+      assert(used==RELEASE_N);
+      forecast=sonicGetRemainingOutputFrames(b);
+      assert(forecast==sonicGetRemainingOutputFrames(a) && forecast>=0);
+      assert(sonicFlushStream(a) && sonicFlushStream(b));
+      assert(sonicSamplesAvailable(b)==forecast);end=used;
+    }
+    count=sonicSamplesAvailable(a);assert(count==sonicSamplesAvailable(b));
+    assert(count<CAPACITY-total);
+    assert(sonicReadNativeFromStream(a,out,CAPACITY)==count);
+    read=sonicReadNativeFromStream(b,out,CAPACITY);assert(read==count);
+    t=center;
+    while(center<end) {++expected;center+=rate;}
+    assert(expected==count);
+    if(next!=target && count) {
+      target=next;start=previous;
+      if(start==0 || target<=start) {previous=target;progress=RELEASE;}
+      else progress=0;
+    }
+    for(j=0;j<count;++j,t+=rate) {
+      if(progress<RELEASE) {
+        double u=(double)++progress/RELEASE;
+        previous=start+(target-start)*(3*u*u-2*u*u*u);
+      } else previous=target;
+      assert(previous<=target+1e-14);
+      if(t-lookahead(mode,rate)>=0 && t+lookahead(mode,rate)<used)
+        assert(fabs((double)out[j*CHANNELS]-.25)<1e-12);
+      if(j<12 || j==count-1 || j%61==0) {
+        double want=reference_cutoff(in,used,t,rate,mode,1,previous);
+        double error=fabs((double)out[j*CHANNELS+1]-want);
+        if(error>maxError) maxError=error;
+        assert(error<(SONIC_SAMPLE_BITS==32?5e-8:3e-9));
+      }
+    }
+    total+=count;consumed=end;
+  }
+  assert(sonicGetPendingResamplerFrames(b)==0 && sonicGetRemainingOutputFrames(b)==0);
+  assert(sonicFlushStream(b) && sonicSamplesAvailable(b)==0);
+  assert(sonicGetResamplerSmoothingFrames(b)==RELEASE);
+  /* Reset/format after a release must not ramp a fresh, fixed-ratio segment. */
+  sonicResetStream(a);sonicResetStream(b);
+  assert(sonicSetStreamFormat(a,48000,CHANNELS) && sonicSetStreamFormat(b,48000,CHANNELS));
+  assert(sonicGetResamplerSmoothingFrames(b)==RELEASE);
+  sonicSetSpeed(a,1);sonicSetPitch(a,1);sonicSetRate(a,1.5f);
+  sonicSetSpeed(b,1);sonicSetPitch(b,1);sonicSetRate(b,1.5f);
+  assert(sonicWriteNativeToStream(a,in,2000) && sonicWriteNativeToStream(b,in,2000));
+  assert(sonicFlushStream(a) && sonicFlushStream(b));
+  i=sonicReadNativeFromStream(a,out,CAPACITY);
+  assert(i<=RELEASE_N && i==sonicReadNativeFromStream(b,in,RELEASE_N));
+  assert(memcmp(out,in,(size_t)i*CHANNELS*sizeof(*in))==0);
+  printf("Cutoff release mode=%d via=%s count=%d reference_error=%.9g\n",
+         mode,viaPitch?"pitch+speed":"rate",total,maxError);
+  sonicDestroyStream(a);sonicDestroyStream(b);free(in);free(out);
+}
+
 static void api(void) {
   sonicStream s=sonicCreateStream(48000,1);
   sonicSample in=(sonicSample).25,out;
   assert(s && sonicGetResamplerHistoryFrames(s)==0);
+  assert(sonicGetResamplerSmoothingFrames(s)==0);
+  assert(sonicGetResamplerSmoothingFrames(NULL)==0);
+  assert(!sonicSetResamplerSmoothingFrames(NULL,1));
+  assert(!sonicSetResamplerSmoothingFrames(s,-1));
+  assert(!sonicSetResamplerSmoothingFrames(s,SONIC_MAX_RESAMPLER_SMOOTHING_FRAMES+1));
+  assert(sonicSetResamplerSmoothingFrames(s,SONIC_MAX_RESAMPLER_SMOOTHING_FRAMES));
+  assert(sonicSetResamplerSmoothingFrames(s,100));
   assert(!sonicSetResamplerHistoryFrames(NULL,1));
   assert(!sonicSetResamplerHistoryFrames(s,-1));
   assert(!sonicSetResamplerHistoryFrames(s,SONIC_MAX_RESAMPLER_HISTORY_FRAMES+1));
@@ -178,10 +283,14 @@ static void api(void) {
   assert(sonicWriteNativeToStream(s,&in,1));
   assert(sonicGetPendingResamplerFrames(s)==0 && sonicGetResamplerLookahead(s)==0);
   assert(!sonicSetResamplerHistoryFrames(s,201));
+  assert(!sonicSetResamplerSmoothingFrames(s,101));
+  assert(sonicSetResamplerSmoothingFrames(s,100));
   assert(sonicSetResamplerHistoryFrames(s,200));
   assert(sonicReadNativeFromStream(s,&out,1)==1 && out==in);
   assert(sonicFlushStream(s) && sonicSamplesAvailable(s)==0);
   assert(sonicSetResamplerHistoryFrames(s,201));
+  assert(sonicGetResamplerSmoothingFrames(s)==100);
+  assert(sonicSetResamplerSmoothingFrames(s,101));
   sonicDestroyStream(s);
 }
 
@@ -192,6 +301,7 @@ int main(void) {
     clock_and_history(mode,0);
     clock_and_history(mode,1);
     flush_debt(mode);
+    if(mode!=SONIC_RESAMPLER_LEGACY) {release_smoothing(mode,0);release_smoothing(mode,1);}
   }
   printf("Dynamic resampler (%d-bit): all tests passed.\n",SONIC_SAMPLE_BITS);
   return 0;

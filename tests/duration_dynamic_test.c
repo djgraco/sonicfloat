@@ -68,6 +68,37 @@ static void tempo(int mode, int viaPitch, float effRate, int readOften) {
   sonicDestroyStream(s);
 }
 
+/* A measured transition sequence crossed the fast outer regime twice and
+   lost 58 real frames at unity FIR rate in 5c.2a. Carry the pre-FIR clock
+   into ordinary PICOLA rather than discarding that accumulated error. */
+static void clock_carry(int mode, float rate) {
+  const float speeds[]={1.75f,1.15f,1.75f,1.75f,.8f,4.f,1.f,2.5f,4.f,1.75f,1.15f,1.15f,1.f,.8f};
+  const int blocks[]={888,581,249,1337,1048,165,566,793,971,496,669,1561,1746,642};
+  sonicSample in[MAX_BLOCK];
+  sonicStream s=sonicCreateStream(48000,1);
+  int i,j,pos=0,total=0,forecast,expected;
+  double ideal=0;
+  assert(s && sonicSetResamplerMode(s,mode));
+  sonicSetRate(s,rate);
+  for(i=0;i<14;++i) {
+    sonicSetSpeed(s,speeds[i]);
+    for(j=0;j<blocks[i];++j)
+      in[j]=(sonicSample)(.6*sin((pos+j)*.031)+.1*sin((pos+j)*.067));
+    pos+=blocks[i];
+    assert(sonicWriteNativeToStream(s,in,blocks[i]));
+    ideal+=blocks[i]/((double)speeds[i]*rate);
+    if(i%3==0) total+=readAll(s);
+  }
+  sonicSetSpeed(s,3.f);
+  expected=(int)floor(ideal+.5);
+  forecast=sonicGetRemainingOutputFrames(s);
+  assert(forecast>=0 && total+forecast==expected);
+  assert(sonicFlushStream(s) && sonicSamplesAvailable(s)==forecast);
+  total+=readAll(s);
+  assert(total==expected);
+  sonicDestroyStream(s);
+}
+
 /* Deliberate empty-buffer underproduction case. Do not invent output after
    all original input is consumed; a nominal length shortfall may remain. */
 static void empty_tail(int mode) {
@@ -145,6 +176,9 @@ int main(void) {
       tempo(mode,p,1.25f,b);
       tempo(mode,p,2.f,b);
     }
+    clock_carry(mode,1.f);
+    clock_carry(mode,1.25f);
+    clock_carry(mode,2.f);
     empty_tail(mode);
     {
       int n=variable_tail(mode,.5f,a);

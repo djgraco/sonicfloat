@@ -365,6 +365,7 @@ struct sonicStreamStruct {
   /* The difference in when the latest output sample was played vs when we
    * wanted.  */
   double timeError;
+  double stretchFrameError; /* Generated minus requested pre-FIR frames. */
   int processingFailed; /* Reset required after incomplete DSP processing. */
   uint64_t ratePhase; /* Q16.48 phase relative to the current input frame. */
   double overlapRemainder; /* Fractional overlap frames, carried across writes. */
@@ -604,6 +605,7 @@ void sonicResetStream(sonicStream stream) {
   stream->remainingInputToCopy = 0;
   stream->inputPlayTime = 0.0f;
   stream->timeError = 0.0f;
+  stream->stretchFrameError = 0.0;
   stream->ratePhase = 0;
   stream->overlapMode = 0;
   stream->overlapRemainder = 0.5;
@@ -1247,6 +1249,7 @@ reset:
   stream->numInputSamples = 0;
   stream->inputPlayTime = 0.0f;
   stream->timeError = 0.0f;
+  stream->stretchFrameError = 0.0;
   stream->numPitchSamples = 0;
   stream->pitchHistory = 0;
   stream->centeredActive = 0;
@@ -2047,6 +2050,14 @@ static int changeSpeed(sonicStream stream, double speed, int outputLimit) {
     stream->timeError = 0.0;
   }
 
+  /* Carry the actual pre-FIR timing error into the existing PICOLA
+     copy/overlap scheduler when parameters vary. The outer-regime overlap
+     rounding and the fixed-parameter path remain unchanged. */
+  if (mode == 0 && stream->durationVariable && !stream->flushing &&
+      !isSpectrogramStream(stream)) {
+    stream->timeError = stream->stretchFrameError * stream->samplePeriod;
+  }
+
   if (stream->numInputSamples < maxRequired || stream->numOutputSamples >= outputLimit) {
     return 1;
   }
@@ -2103,6 +2114,7 @@ static int changeSpeed(sonicStream stream, double speed, int outputLimit) {
    volume. */
 static int processStreamInput(sonicStream stream) {
   int originalNumOutputSamples = stream->numOutputSamples;
+  int originalNumInputSamples = stream->numInputSamples;
   double rate = (double)stream->rate * stream->pitch;
   double localSpeed;
   int outputLimit = frameLimit(stream->numChannels);
@@ -2131,6 +2143,13 @@ static int processStreamInput(sonicStream stream) {
     if (!changeSpeed(stream, localSpeed, outputLimit)) goto failed;
   } else {
     if (!copyInputToOutput(stream, stream->numInputSamples)) goto failed;
+  }
+  /* Account for actual generated/consumed frames before resampling. Use
+     the requested buffered speed, not the current setter or FIR clock.
+     Flush padding is not real input and is excluded. */
+  if (!stream->flushing && !isSpectrogramStream(stream)) {
+    stream->stretchFrameError += (stream->numOutputSamples - originalNumOutputSamples) -
+        (originalNumInputSamples - stream->numInputSamples) / localSpeed;
   }
   /* If a resampled segment still has pending pitch samples, keep them in
      order even when the effective rate changes back to unity. This retains

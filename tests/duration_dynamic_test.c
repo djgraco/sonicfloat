@@ -122,6 +122,63 @@ static void empty_tail(int mode) {
   sonicDestroyStream(s);
 }
 
+/* Constant stereo DC detects padded analysis samples leaking into audio.
+   Cover very short clips, both quality settings and all FIR selections at
+   unity effective rate. The untouched streaming output and terminal output
+   must preserve the same DC level in both native precisions. */
+static void dc_tail(int mode) {
+  const float speeds[]={.25f,.5f,.8f,1.15f,1.75f,2.5f,4.f,10.f};
+  const int lengths[]={1,2,7,37,333,1000,2048};
+  sonicSample in[2*257],out[2*257];
+  int i,j,q,a,b,pos,k,got,total,forecast,expected;
+  for(i=0;i<257;++i) { in[2*i]=(sonicSample).25; in[2*i+1]=(sonicSample)-.125; }
+  for(q=0;q<2;++q) for(a=0;a<8;++a) for(b=0;b<7;++b) {
+    sonicStream s=sonicCreateStream(22050,2);
+    assert(s && sonicSetResamplerMode(s,mode));
+    sonicSetQuality(s,q); sonicSetSpeed(s,speeds[a]);
+    total=0;
+    for(pos=0;pos<lengths[b];pos+=k) {
+      k=lengths[b]-pos; if(k>257) k=257;
+      assert(sonicWriteNativeToStream(s,in,k));
+    }
+    forecast=sonicGetRemainingOutputFrames(s);
+    expected=(int)floor(lengths[b]/(double)speeds[a]+.5);
+    assert(forecast==expected && sonicFlushStream(s));
+    while((got=sonicReadNativeFromStream(s,out,257))>0) {
+      for(j=0;j<got;++j) {
+        assert(fabs((double)out[2*j]-.25)<1e-12);
+        assert(fabs((double)out[2*j+1]+.125)<1e-12);
+      }
+      total+=got;
+    }
+    assert(total==forecast && sonicGetPendingInputFrames(s)==0);
+    assert(sonicGetPendingResamplerFrames(s)==0);
+    assert(sonicGetRemainingOutputFrames(s)==0);
+    assert(sonicFlushStream(s) && sonicSamplesAvailable(s)==0);
+    sonicDestroyStream(s);
+  }
+  printf("real stereo DC tail mode=%d: 112 cases passed\n",mode);
+}
+
+/* Regression: fixed speed can exhaust the raw queue in ordinary PICOLA
+   before reaching the nominal target. No extra zero/repeated audio then. */
+static void fixed_empty_tail(int mode) {
+  sonicSample in[257];
+  sonicStream s=sonicCreateStream(22050,1);
+  int pos,i,n,total=0;
+  assert(s && sonicSetResamplerMode(s,mode));
+  sonicSetSpeed(s,1.15f); sonicSetQuality(s,0);
+  for(pos=0;pos<1473;pos+=n) {
+    n=1473-pos; if(n>257) n=257;
+    for(i=0;i<n;++i) in[i]=(sonicSample)(.6*sin(2*PI*350*(pos+i)/22050.+.37));
+    assert(sonicWriteNativeToStream(s,in,n)); total+=readAll(s);
+  }
+  assert(sonicGetPendingInputFrames(s)==0 && sonicGetPendingResamplerFrames(s)==0);
+  assert(sonicGetRemainingOutputFrames(s)==0 && total<=(int)floor(1473/(double)1.15f+.5));
+  assert(sonicFlushStream(s) && sonicSamplesAvailable(s)==0);
+  sonicDestroyStream(s);
+}
+
 /* With a changing FIR clock and unstretched input, the exact future output
    query is intentionally unknown. A speed setter without subsequent input
    must not relabel already queued time during flush. */
@@ -180,6 +237,8 @@ int main(void) {
     clock_carry(mode,1.25f);
     clock_carry(mode,2.f);
     empty_tail(mode);
+    dc_tail(mode);
+    fixed_empty_tail(mode);
     {
       int n=variable_tail(mode,.5f,a);
       assert(n==267 && n==variable_tail(mode,3.f,c));

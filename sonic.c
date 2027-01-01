@@ -379,6 +379,8 @@ struct sonicStreamStruct {
   int durationPrefix; /* Already finalized frames from an earlier segment. */
   int durationVariable; /* Changed speed, pitch or rate since segment start. */
   int flushing;
+  int tailSourceFrames; /* Real source count for audio-only terminal extension. */
+  int tailSourcePeriod; /* Reuse this many real frames at the endpoint. */
   int flushLimit; /* Final queue size; applies after resampling. */
   int quality;
   int numChannels;
@@ -618,6 +620,7 @@ void sonicResetStream(sonicStream stream) {
   stream->durationPrefix = 0;
   stream->durationVariable = 0;
   stream->flushing = 0;
+  stream->tailSourceFrames = stream->tailSourcePeriod = 0;
   stream->flushLimit = 0;
   stream->prevPeriod = 0;
   stream->prevMinDiff = 0.0;
@@ -717,6 +720,7 @@ sonicStream sonicCreateStream(int sampleRate, int numChannels) {
   stream->durationPrefix = 0;
   stream->durationVariable = 0;
   stream->flushing = 0;
+  stream->tailSourceFrames = stream->tailSourcePeriod = 0;
   stream->flushLimit = 0;
   stream->quality = 0;
   return stream;
@@ -907,13 +911,39 @@ static int copyInputToOutput(sonicStream stream, int numSamples) {
   return 1;
 }
 
+/* A terminal audio operation may need another pitch period of support.
+   Map only its audio source to a genuine frame of the final real period;
+   the zero-extended AMDF analysis buffer is never an audio source. */
+static int tailSourceIndex(sonicStream stream, int index) {
+  int real = stream->tailSourceFrames, period = stream->tailSourcePeriod;
+  if (index < real) return index;
+  return real - period + (index - real) % period;
+}
+
+static void copyAudioFrames(sonicStream stream, sonicSample *out,
+                            sonicSample *in, int frames) {
+  int channels = stream->numChannels;
+  if (stream->tailSourceFrames) {
+    int i, start = (int)((in - stream->inputBuffer) / channels);
+    if (start >= stream->tailSourceFrames || frames > stream->tailSourceFrames - start) {
+      for (i = 0; i < frames; ++i) {
+        memcpy(out + i * channels, stream->inputBuffer +
+               tailSourceIndex(stream, start + i) * channels,
+               (size_t)channels * sizeof(sonicSample));
+      }
+      return;
+    }
+  }
+  memcpy(out, in, (size_t)frames * channels * sizeof(sonicSample));
+}
+
 /* Copy from samples to the output buffer */
 static int copyToOutput(sonicStream stream, sonicSample* samples, int numSamples) {
   if (!enlargeOutputBufferIfNeeded(stream, numSamples)) {
     return 0;
   }
-  memcpy(stream->outputBuffer + stream->numOutputSamples * stream->numChannels,
-         samples, numSamples * sizeof(sonicSample) * stream->numChannels);
+  copyAudioFrames(stream, stream->outputBuffer + stream->numOutputSamples * stream->numChannels,
+                  samples, numSamples);
   stream->numOutputSamples += numSamples;
   return 1;
 }
@@ -1116,10 +1146,10 @@ int sonicGetRemainingOutputFrames(sonicStream stream) {
   rate = (double)stream->rate * stream->pitch;
   if (durationTargetActive(stream) && rate == stream->durationRate)
     target = remainingDuration(stream);
-  if (!stream->durationVariable || stream->numInputSamples != 0) {
+  if (stream->numInputSamples != 0) {
     return target >= 0.0 && target <= frameLimit(stream->numChannels) ? (int)target : -1;
   }
-  /* For a dynamic segment with no unstretched input, do not predict output
+  /* With no unstretched input, do not predict output
      beyond the actual pending FIR centers just to meet a duration target. */
   if (!pendingRateOutput(stream, rate, stream->numPitchSamples - stream->pitchHistory, &count))
     return -1;
@@ -1146,6 +1176,25 @@ int sonicGetTimeStretchLookahead(sonicStream stream) {
 
 static int adjustRate(sonicStream stream, double rate, int originalNumOutputSamples);
 static int adjustRateCentered(sonicStream stream, double rate, int originalNumOutputSamples);
+static int renderStretchTail(sonicStream stream, int frames);
+
+/* Minimal additional pre-FIR frames required to reach a queue target.
+   Use the same Q16.48 phase comparison as pendingRateOutput; no floating
+   conversion of large phase/count products. */
+static int requiredTailFrames(sonicStream stream, double rate, int count, int *frames) {
+  int pending = stream->numPitchSamples - stream->pitchHistory;
+  int lo = 0, hi = frameLimit(stream->numChannels) - stream->numPitchSamples;
+  uint64_t step = (uint64_t)(rate * (double)RATE_PHASE_ONE + 0.5);
+  if (count <= 0) { *frames = 0; return 1; }
+  if (cursorAtEnd(stream->ratePhase, step, count - 1, pending + hi)) return 0;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (cursorAtEnd(stream->ratePhase, step, count - 1, pending + mid)) lo = mid + 1;
+    else hi = mid;
+  }
+  *frames = lo;
+  return 1;
+}
 
 /* Force the sonic stream to generate output using whatever data it currently
    has.  No extra delay will be added to the output, but flushing in the middle
@@ -1164,8 +1213,7 @@ int sonicFlushStream(sonicStream stream) {
   targetActive = durationTargetActive(stream) && rate == stream->durationRate;
   if (!targetActive && remainingSamples == 0 &&
       stream->numPitchSamples == stream->pitchHistory) goto reset;
-  if (stream->durationVariable && remainingSamples == 0 &&
-      !isSpectrogramStream(stream)) {
+  if (remainingSamples == 0 && !isSpectrogramStream(stream)) {
     if (!pendingRateOutput(stream, rate, stream->numPitchSamples - stream->pitchHistory, &pendingCount)) return 0;
     target = stream->numOutputSamples + pendingCount;
     if (targetActive && remainingDuration(stream) < target)
@@ -1192,40 +1240,53 @@ int sonicFlushStream(sonicStream stream) {
   if (!(target >= 0.0 && target <= frameLimit(stream->numChannels))) return 0;
   expectedOutputSamples = (int)target;
 
-  /* No time-stretch input remains: flush only the actual resampler queue.
-     Centered FIR uses implicit zero extension; legacy supplies its own
-     lookahead. Do not synthesize a block through time stretching. */
-  if (exactPending && stream->numOutputSamples < expectedOutputSamples) {
-    int ok;
-    stream->flushing = 1;
-    stream->flushLimit = expectedOutputSamples;
-    ok = stream->resamplerMode == SONIC_RESAMPLER_LEGACY ?
-         adjustRate(stream, rate, originalOutput) :
-         adjustRateCentered(stream, rate, originalOutput);
-    stream->flushing = 0;
-    if (!ok) {
-      stream->numOutputSamples = originalOutput;
-      stream->processingFailed = 1;
-      return 0;
+  /* Audio flush: render from the real buffered tail, using a real period
+     for unavailable audio support, then independently drain the FIR's real
+     centers. Zero extension is only analysis/FIR support, never stretch audio. */
+  if (!isSpectrogramStream(stream)) {
+    int ok = 1, resample = resamplerNeeded(stream, rate);
+    if (stream->numOutputSamples < expectedOutputSamples) {
+      int frames = expectedOutputSamples - originalOutput;
+      if (remainingSamples > 0) {
+        if (resample) {
+          int limit = frameLimit(stream->numChannels) - stream->numPitchSamples;
+          double nominal = floor(stream->inputPlayTime / stream->samplePeriod -
+                                 (targetActive ? stream->stretchFrameError : 0.0) + 0.5);
+          /* Keep the pre-FIR length nearest its actual stretch clock when
+             possible, but provide sufficient real support for the target. */
+          if (!requiredTailFrames(stream, rate, frames, &frames)) return 0;
+          if (nominal > frames) {
+            if (!(nominal <= limit)) return 0;
+            frames = (int)nominal;
+          }
+        }
+        if (!renderStretchTail(stream, frames)) ok = 0;
+      }
+      if (ok && resample) {
+        stream->flushing = 1;
+        stream->flushLimit = expectedOutputSamples;
+        ok = stream->resamplerMode == SONIC_RESAMPLER_LEGACY ?
+             adjustRate(stream, rate, originalOutput) :
+             adjustRateCentered(stream, rate, originalOutput);
+        stream->flushing = 0;
+      }
+      if (!ok) {
+        stream->numOutputSamples = originalOutput;
+        stream->processingFailed = 1;
+        return 0;
+      }
+      if (stream->volume != 1.0f) {
+        scaleSamples(stream->outputBuffer + originalOutput * stream->numChannels,
+                     (stream->numOutputSamples - originalOutput) * stream->numChannels,
+                     stream->volume);
+      }
     }
-    if (stream->volume != 1.0f) {
-      scaleSamples(stream->outputBuffer + originalOutput * stream->numChannels,
-                   (stream->numOutputSamples - originalOutput) * stream->numChannels,
-                   stream->volume);
-    }
-  /* Supply the original lookahead padding only if more output is necessary.
-     The constant-parameter duration counter never includes this padding. */
-  } else if (stream->numOutputSamples < expectedOutputSamples ||
-      (isSpectrogramStream(stream) && remainingSamples > 0)) {
+  /* Preserve the separate optional spectrogram analysis contract. */
+  } else if (remainingSamples > 0) {
     if (!enlargeInputBufferIfNeeded(stream, 2 * maxRequired)) return 0;
     memset(stream->inputBuffer + remainingSamples * stream->numChannels, 0,
            2 * maxRequired * sizeof(sonicSample) * stream->numChannels);
-    if (stream->durationVariable && remainingSamples > 0 && !isSpectrogramStream(stream)) {
-      stream->numInputSamples += 2 * maxRequired;
-      stream->inputPlayTime += 2 * maxRequired * stream->samplePeriod / speed;
-    } else {
-      updateNumInputSamples(stream, 2 * maxRequired);
-    }
+    updateNumInputSamples(stream, 2 * maxRequired);
     stream->flushing = 1;
     stream->flushLimit = expectedOutputSamples;
     if (!sonicWriteFloatToStream(stream, NULL, 0)) {
@@ -1265,6 +1326,7 @@ reset:
   stream->durationPrefix = 0;
   stream->durationVariable = 0;
   stream->flushing = 0;
+  stream->tailSourceFrames = stream->tailSourcePeriod = 0;
   stream->flushLimit = 0;
   return 1;
 }
@@ -1423,6 +1485,56 @@ static void overlapAdd(int numSamples, int numChannels, sonicSample* out,
       }
     }
   }
+}
+
+/* Estimate the terminal repeat period from real samples only. If fewer
+   than two minimum periods are available, use the whole genuine fragment
+   rather than pretending an AMDF comparison exists. */
+static int boundedTailPeriod(sonicStream stream, sonicSample *in, int frames, int previous) {
+  int maxPeriod = frames / 2, minPeriod = stream->minPeriod;
+  int i, j, channels = stream->numChannels;
+  const sonicSample *samples = in;
+  double minDiff, maxDiff;
+  if (maxPeriod > stream->maxPeriod) maxPeriod = stream->maxPeriod;
+  if (maxPeriod < minPeriod) return previous > 0 && previous <= frames ? previous : frames;
+  if (channels > 1) {
+    for (i = 0; i < 2 * maxPeriod; ++i) {
+      double value = 0.0;
+      for (j = 0; j < channels; ++j) value += in[i * channels + j];
+      stream->downSampleBuffer[i] = (sonicSample)(value / channels);
+    }
+    samples = stream->downSampleBuffer;
+  }
+  return findPitchPeriodInRange(samples, minPeriod, maxPeriod, &minDiff, &maxDiff);
+}
+
+/* Same overlap ramp as overlapAdd, with real-source mapping only when a
+   flush operation touches the analysis extension. */
+static void overlapAudio(sonicStream stream, int frames, sonicSample *out,
+                         sonicSample *down, sonicSample *up) {
+  int channels = stream->numChannels;
+  if (stream->tailSourceFrames) {
+    int a = (int)((down - stream->inputBuffer) / channels);
+    int b = (int)((up - stream->inputBuffer) / channels);
+    int ch, t;
+    if (a >= stream->tailSourceFrames || b >= stream->tailSourceFrames ||
+        frames > stream->tailSourceFrames - a || frames > stream->tailSourceFrames - b) {
+      for (ch = 0; ch < channels; ++ch) {
+        for (t = 0; t < frames; ++t) {
+#ifdef SONIC_USE_SIN
+          double ratio = sin(t * 3.14159265358979323846 / (2 * frames));
+#else
+          double ratio = (double)t / frames;
+#endif
+          sonicSample d = stream->inputBuffer[tailSourceIndex(stream, a + t) * channels + ch];
+          sonicSample u = stream->inputBuffer[tailSourceIndex(stream, b + t) * channels + ch];
+          out[t * channels + ch] = (sonicSample)((double)d * (1.0 - ratio) + (double)u * ratio);
+        }
+      }
+      return;
+    }
+  }
+  overlapAdd(frames, channels, out, down, up);
 }
 
 /* Just move the new samples in the output buffer to the pitch buffer */
@@ -1967,9 +2079,9 @@ static int skipPitchPeriod(sonicStream stream, sonicSample* samples, double spee
   /* At very high speed, consuming a period with no overlap is valid. */
   if (newSamples == 0) return 0;
   if (!enlargeOutputBufferIfNeeded(stream, newSamples)) return -1;
-  overlapAdd(newSamples, numChannels,
-             stream->outputBuffer + stream->numOutputSamples * numChannels,
-             samples, samples + period * numChannels);
+  overlapAudio(stream, newSamples,
+               stream->outputBuffer + stream->numOutputSamples * numChannels,
+               samples, samples + period * numChannels);
   stream->numOutputSamples += newSamples;
   return newSamples;
 }
@@ -2007,10 +2119,10 @@ static int insertPitchPeriod(sonicStream stream, sonicSample* samples, double sp
   if (!enlargeOutputBufferIfNeeded(stream, total)) return -1;
   out = stream->outputBuffer + stream->numOutputSamples * numChannels;
   for (j = 0; j < repetitions; j++) {
-    memcpy(out, samples, (size_t)period * numChannels * sizeof(sonicSample));
+    copyAudioFrames(stream, out, samples, period);
     out += period * numChannels;
   }
-  overlapAdd(newSamples, numChannels, out, samples + period * numChannels, samples);
+  overlapAudio(stream, newSamples, out, samples + period * numChannels, samples);
   stream->numOutputSamples += total;
   return newSamples;
 }
@@ -2107,6 +2219,43 @@ static int changeSpeed(sonicStream stream, double speed, int outputLimit) {
   } while (position <= numSamples - maxRequired && stream->numOutputSamples < outputLimit);
   removeInputSamples(stream, position);
   return 1;
+}
+
+/* Flush the real queued tail through the existing PICOLA scheduler.
+   A zero analysis extension supports the unchanged period detector. The
+   audio wrappers map every out-of-range copy/overlap source back onto the
+   last actual pitch period, so padding cannot appear in the waveform.
+   Never do this when there was no real original input at flush entry. */
+static int renderStretchTail(sonicStream stream, int frames) {
+  int real = stream->numInputSamples, channels = stream->numChannels;
+  int start = stream->numOutputSamples, padding = 2 * stream->maxRequired, ok;
+  double speed = bufferedStretchSpeed(stream);
+  if (frames == 0) return 1;
+  if (real <= 0 || !enlargeOutputBufferIfNeeded(stream, frames)) return 0;
+  stream->tailSourcePeriod = boundedTailPeriod(stream, stream->inputBuffer, real, stream->prevPeriod);
+  stream->tailSourceFrames = real;
+  if (speed >= 0.99999 && speed <= 1.00001) {
+    copyAudioFrames(stream, stream->outputBuffer + start * channels,
+                    stream->inputBuffer, frames);
+    stream->numOutputSamples += frames;
+    ok = 1;
+  } else {
+    if (!enlargeInputBufferIfNeeded(stream, padding)) {
+      stream->tailSourceFrames = stream->tailSourcePeriod = 0;
+      return 0;
+    }
+    memset(stream->inputBuffer + real * channels, 0,
+           (size_t)padding * channels * sizeof(sonicSample));
+    stream->numInputSamples += padding;
+    stream->inputPlayTime += padding * stream->samplePeriod / speed;
+    stream->flushing = 1;
+    ok = changeSpeed(stream, speed, start + frames);
+    stream->flushing = 0;
+    if (stream->numOutputSamples > start + frames) stream->numOutputSamples = start + frames;
+    if (stream->numOutputSamples != start + frames) ok = 0;
+  }
+  stream->tailSourceFrames = stream->tailSourcePeriod = 0;
+  return ok;
 }
 
 /* Resample as many pitch periods as we have buffered on the input.  Return 0 if

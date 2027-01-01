@@ -246,12 +246,16 @@ int sonicReadUnsignedCharFromStream(sonicStream stream, unsigned char* samples,
    has.  No extra delay will be added to the output, but flushing in the middle
    of words could introduce distortion. Return 0 on failure or a NULL stream,
    otherwise 1. For a segment with fixed speed, pitch and rate, the final
-   frame count is rounded from the real input count / (speed * rate).
+   nominal frame count is rounded from the real input count / (speed * rate).
    If the effective resampler ratio (rate * pitch) remains constant across
    processing, a variable-tempo segment targets the rounded sum of real
-   frames / (speed * rate) across writes. If its time-stretch buffer is already
-   empty, flush will not generate extra synthetic frames to meet that target;
-   only real pending resampler centers can be emitted. Output
+   frames / (speed * rate) across writes. For either fixed or variable tempo,
+   if the time-stretch buffer is already empty, flush emits only real pending
+   resampler centers rather than manufacturing frames to reach that target.
+   At a nonempty stretch tail, the existing overlap/copy scheduler can reuse
+   a final real pitch period for unavailable terminal audio support; zero
+   extension is used for analysis and FIR support, not as stretch audio.
+   The final original sample need not appear unchanged. Output
    exceeding the currently earned duration is held until more input arrives
    or the segment is flushed. A successful flush clears the resampler phase
    and duration accounting for the next segment. After changing effective
@@ -326,9 +330,9 @@ int sonicGetTimeStretchLookahead(sonicStream stream);
 /* Number of output frames remaining to read after a successful flush with no
    further input or parameter changes, including already available output.
    Predictable for a constant effective FIR ratio (subject to successful DSP)
-   and for a variable FIR ratio with no unstretched input. A dynamic segment
-   with empty time-stretch input reports only real pending output, even if
-   the ideal duration is longer. Returns -1 if not predictable or if invalid,
+   and for a variable FIR ratio with no unstretched input. Any segment with
+   empty time-stretch input reports only real pending output, even if the
+   nominal duration is longer. Returns -1 if not predictable or if invalid,
    failed, analysis-only or too large. Does not perform DSP. */
 int sonicGetRemainingOutputFrames(sonicStream stream);
 /* Get the sample rate of the stream. */

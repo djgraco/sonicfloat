@@ -120,6 +120,30 @@ static void failEveryDspAllocation(int mode) {
   printf("mode=%d: %zu DSP allocation failure points checked\n", mode, count);
 }
 
+/* A terminal-only expansion must leave previously finalized output intact
+   on allocation failure, and reset must permit normal reuse. */
+static void failFlushAllocation(int mode) {
+  sonicStream s=sonicCreateStream(8000,2);
+  sonicSample out[4];
+  int prefix=2;
+  assert(s && sonicSetResamplerMode(s,mode));
+  assert(sonicWriteNativeToStream(s,signal,prefix));
+  assert(sonicFlushStream(s) && sonicSamplesAvailable(s)==prefix);
+  sonicSetSpeed(s,.05f);
+  assert(sonicWriteNativeToStream(s,signal,200));
+  assert(sonicGetPendingInputFrames(s)==200 && sonicSamplesAvailable(s)==prefix);
+  sonicTrackFailAfter(0);
+  assert(!sonicFlushStream(s));
+  sonicTrackFailAfter(-1);
+  assert(sonicReadNativeFromStream(s,out,prefix)==prefix);
+  assert(memcmp(out,signal,sizeof out)==0);
+  sonicResetStream(s); sonicSetSpeed(s,1);
+  assert(sonicWriteNativeToStream(s,signal,prefix) && sonicFlushStream(s));
+  assert(sonicReadNativeFromStream(s,out,prefix)==prefix);
+  assert(memcmp(out,signal,sizeof out)==0);
+  sonicDestroyStream(s); sonicTrackRequireEmpty();
+}
+
 static void repeatedLifetimes(void) {
   int i;
   for (i = 0; i < 20; ++i) {
@@ -148,7 +172,7 @@ int main(int argc, char **argv) {
     signal[i] = (sonicSample)(.5 * sin(i * .037) + .1 * cos(i * .17));
   trackerSelfTest();
   failedCreationAndFormat();
-  for (i = 0; i < 3; ++i) failEveryDspAllocation(i);
+  for (i = 0; i < 3; ++i) { failEveryDspAllocation(i); failFlushAllocation(i); }
   repeatedLifetimes();
   sonicDestroyStream(NULL);
   sonicTrackRequireEmpty();

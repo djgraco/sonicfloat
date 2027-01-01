@@ -43,7 +43,7 @@ static void drain(sonicStream stream, int sr, int q, Controls c, int mode,
 static void run(int sr, int q, Controls c, int mode, int resampler) {
   sonicSample in[BLOCK * CHANNELS];
   sonicStream stream = sonicCreateStream(sr, CHANNELS);
-  int i, pos, n, total = 0, expected;
+  int i, pos, n, total = 0, expected, pending, forecast, beforeFlush;
   int frames = sr / 2;
   double peakL = 0.0, peakR = 0.0;
   if (!stream) fail("create", sr, q, c, mode);
@@ -63,10 +63,20 @@ static void run(int sr, int q, Controls c, int mode, int resampler) {
       fail("write", sr, q, c, mode);
     drain(stream, sr, q, c, mode, &total, &peakL, &peakR);
   }
-  if (!sonicFlushStream(stream)) fail("flush", sr, q, c, mode);
+  pending = sonicGetPendingInputFrames(stream);
+  forecast = sonicGetRemainingOutputFrames(stream);
+  beforeFlush = total;
+  if (forecast < 0 || !sonicFlushStream(stream)) fail("flush", sr, q, c, mode);
   drain(stream, sr, q, c, mode, &total, &peakL, &peakR);
   expected = (int)floor(frames / ((double)c.speed * (double)c.rate) + 0.5);
-  if (total != expected) fail("incorrect duration", sr, q, c, mode);
+  /* A fully consumed stretch queue may not manufacture frames just to
+     reach the nominal length. The forecast must still be exact. */
+  if (total != beforeFlush + forecast || total > expected ||
+      ((pending > 0 || fabs((double)c.speed / c.pitch - 1.0) < .00001) && total != expected))
+    fail("incorrect duration", sr, q, c, mode);
+  if (total < expected)
+    printf("Empty-tail shortfall: sr=%d q=%d speed=%g pitch=%g rate=%g signal=%d resampler=%d frames=%d\n",
+           sr,q,c.speed,c.pitch,c.rate,mode,resampler,expected-total);
   if (mode != 0 && peakL <= 1.0) fail("headroom lost", sr, q, c, mode);
   if (mode == 2 && !(peakR > 2e-9 && peakR < 3e-8))
     fail("sub-PCM16 signal lost or amplified", sr, q, c, mode);

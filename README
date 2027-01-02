@@ -87,6 +87,17 @@ All modes use a 48-fractional-bit phase schedule, double
 coefficients/accumulation and native float32 or float64 samples without PCM
 scaling. See doc/resampler-hann-5b2.md and doc/resampler-hq-5b3.md for
 measurements and limitations.
+Stage 9 evaluates four adjacent AMDF candidates together without changing
+their individual sum order or the winning-period tie-break. Centered FIR
+processing reuses exact double weights for eligible recurring Q16.48 phases
+(integer/half-integer steps), only at the target cutoff. Neither optimization
+changes the algorithm, filter design, phase clock or public API. The FIR
+cache is call-local, bounded (~16 KiB stack), disabled in SONIC_NO_MALLOC
+builds, and falls back to the original direct evaluation for other ratios.
+Both fast paths are disabled on unknown/excess-precision and detected
+fast-math targets. Define SONIC_REFERENCE_DSP for a scalar diagnostic
+comparison. See doc/performance-stage9.md for measured speedups, identity
+tests and their platform limits.
 The Java, lite and experimental implementations have not been ported.
 Static-buffer builds (SONIC_NO_MALLOC) require more memory for wider samples;
 the default arena size is scaled accordingly. Set MAX_MEMORY when necessary

@@ -264,6 +264,57 @@ static void release_smoothing(int mode,int viaPitch) {
   sonicDestroyStream(a);sonicDestroyStream(b);free(in);free(out);
 }
 
+/* Stage 9: a large write can reuse exact FIR weights while one-frame
+   writes mostly exercise the uncached path. Carry a non-binary phase
+   into both integer and half-integer steps and cross a cutoff release. */
+static int render_exact_phases(int mode, int smoothing, int block,
+                               const sonicSample *in, sonicSample *out) {
+  const int segments[]={1300,1800,1200,900};
+  const float rates[]={1.19f,2,.5f,1.5f};
+  sonicStream s=sonicCreateStream(48000,CHANNELS);
+  int pos=0, total=0, seg;
+  assert(s && sonicSetResamplerMode(s,mode));
+  assert(sonicSetResamplerHistoryFrames(s,4096));
+  assert(sonicSetResamplerSmoothingFrames(s,smoothing));
+  for(seg=0;seg<4;++seg) {
+    int remain=segments[seg];
+    sonicSetRate(s,rates[seg]);
+    while(remain>0) {
+      int n=remain<block?remain:block;
+      int count;
+      assert(sonicWriteNativeToStream(s,in+pos*CHANNELS,n));
+      pos+=n;remain-=n;
+      count=sonicSamplesAvailable(s);
+      assert(count<=CAPACITY-total);
+      assert(sonicReadNativeFromStream(s,out+total*CHANNELS,count)==count);
+      total+=count;
+    }
+  }
+  assert(sonicFlushStream(s));
+  assert(sonicSamplesAvailable(s)<=CAPACITY-total);
+  total+=sonicReadNativeFromStream(s,out+total*CHANNELS,CAPACITY-total);
+  assert(sonicSamplesAvailable(s)==0 && sonicGetRemainingOutputFrames(s)==0);
+  sonicDestroyStream(s);
+  return total;
+}
+
+static void exact_phase_partition(int mode, int smoothing) {
+  sonicSample *in=(sonicSample *)malloc(5200*CHANNELS*sizeof(*in));
+  sonicSample *a=(sonicSample *)malloc(CAPACITY*CHANNELS*sizeof(*a));
+  sonicSample *b=(sonicSample *)malloc(CAPACITY*CHANNELS*sizeof(*b));
+  int i,na,nb;
+  assert(in && a && b);
+  for(i=0;i<5200;++i) {
+    in[i*CHANNELS]=(sonicSample)(.42*sin(i*.031)+.18*cos(i*.311));
+    in[i*CHANNELS+1]=(sonicSample)(.31*cos(i*.047)-.21*sin(i*.173));
+  }
+  na=render_exact_phases(mode,smoothing,4096,in,a);
+  nb=render_exact_phases(mode,smoothing,1,in,b);
+  assert(na==nb && memcmp(a,b,(size_t)na*CHANNELS*sizeof(*a))==0);
+  printf("Exact FIR phase partition mode=%d smoothing=%d count=%d\n",mode,smoothing,na);
+  free(in);free(a);free(b);
+}
+
 static void api(void) {
   sonicStream s=sonicCreateStream(48000,1);
   sonicSample in=(sonicSample).25,out;
@@ -301,7 +352,10 @@ int main(void) {
     clock_and_history(mode,0);
     clock_and_history(mode,1);
     flush_debt(mode);
-    if(mode!=SONIC_RESAMPLER_LEGACY) {release_smoothing(mode,0);release_smoothing(mode,1);}
+    if(mode!=SONIC_RESAMPLER_LEGACY) {
+      release_smoothing(mode,0);release_smoothing(mode,1);
+      exact_phase_partition(mode,0);exact_phase_partition(mode,240);
+    }
   }
   printf("Dynamic resampler (%d-bit): all tests passed.\n",SONIC_SAMPLE_BITS);
   return 0;

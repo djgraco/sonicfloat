@@ -28,6 +28,22 @@
 #define HANN_RADIUS 32.0
 #define HQ_RADIUS 192.0
 
+/* The exact fast paths rely on double expressions being evaluated as
+   double. Keep the original scalar path on excess-precision or unknown
+   targets (e.g. some x87 configurations), and never enable fast-math. */
+#if !defined(SONIC_REFERENCE_DSP) && !defined(__FAST_MATH__) && !defined(_M_FP_FAST) && \
+    ((defined(FLT_EVAL_METHOD) && FLT_EVAL_METHOD == 0) || \
+     (defined(__FLT_EVAL_METHOD__) && __FLT_EVAL_METHOD__ == 0))
+#define SONIC_EXACT_DSP 1
+#else
+#define SONIC_EXACT_DSP 0
+#endif
+#if SONIC_EXACT_DSP && !defined(SONIC_NO_MALLOC)
+#define SONIC_EXACT_FIR_CACHE 1
+#else
+#define SONIC_EXACT_FIR_CACHE 0
+#endif
+
 /* Original Hann-windowed sinc kernel, evaluated at the same 50 grid points
    per sample interval (x = k / 50, k = 0..600) as Bill Cox's integer table:
 
@@ -1419,9 +1435,41 @@ static int findPitchPeriodInRange(const sonicSample* samples, int minPeriod,
   double minDiff = 0.0, maxDiff = 0.0;
   int i;
 
-  for (period = minPeriod; period <= maxPeriod; period++) {
+#if SONIC_EXACT_DSP
+  /* Evaluate adjacent candidates together. For each candidate the order
+     of subtraction, fabs, addition and division is unchanged. Independent
+     accumulators expose parallel work without reassociating any AMDF sum. */
+  for (period = minPeriod; period <= maxPeriod - 3; period += 4) {
+    double diffs[4] = {0.0, 0.0, 0.0, 0.0};
+    int j;
+    for (i = 0; i < period; ++i) {
+      double x = (double)samples[i];
+      diffs[0] += fabs(x - (double)samples[i + period]);
+      diffs[1] += fabs(x - (double)samples[i + period + 1]);
+      diffs[2] += fabs(x - (double)samples[i + period + 2]);
+      diffs[3] += fabs(x - (double)samples[i + period + 3]);
+    }
+    /* The three longer candidates have 1, 2 and 3 additional terms. */
+    for (j = 0; j < 4; ++j) {
+      int p = period + j;
+      double diff = diffs[j];
+      for (i = period; i < p; ++i) {
+        diff += fabs((double)samples[i] - (double)samples[i + p]);
+      }
+      diff /= p;
+      if (p == minPeriod || diff < minDiff) {
+        minDiff = diff;
+        bestPeriod = p;
+      }
+      if (diff > maxDiff) maxDiff = diff;
+    }
+  }
+#else
+  period = minPeriod;
+#endif
+  for (; period <= maxPeriod; ++period) {
     double diff = 0.0;
-    for (i = 0; i < period; i++) {
+    for (i = 0; i < period; ++i) {
       diff += fabs((double)samples[i] - (double)samples[i + period]);
     }
     diff /= period;
@@ -2064,12 +2112,116 @@ static void hqInterpolate(sonicStream stream, int position, double fraction,
   for (j = 0; j < channels; ++j) out[j] = (sonicSample)(accum[j] / sum);
 }
 
+#if SONIC_EXACT_FIR_CACHE
+/* A call-local bank for at most two exactly recurring Q16.48 fractions.
+   Never quantize a fraction or change any coefficient. Limit stack use and
+   keep the small-arena configuration on its original uncached path. */
+#define FIR_CACHE_MAX_TAPS 1025
+struct centeredKernel {
+  uint64_t phase;
+  int valid, first, last;
+  double sum;
+  double weights[FIR_CACHE_MAX_TAPS];
+};
+
+/* The same recurrence and accumulation order as the direct kernels. Store
+   the unnormalized double weights, including those outside real input.
+   The direct-filter reference build and partition tests check equivalence. */
+static void buildCenteredKernel(struct centeredKernel *kernel, int hq,
+                                uint64_t phase, double fraction, double radius,
+                                double cutoff, double sincSin, double sincCos,
+                                double winSin, double winCos) {
+  int i, first = (int)ceil(fraction - radius), last = (int)floor(fraction + radius);
+  double sum = 0.0;
+  kernel->first = first;
+  kernel->last = last;
+  if (hq) {
+    double argStep = HANN_PI * cutoff;
+    double gridStep = (double)KAISER_GRID / radius;
+    double z = argStep * (first - fraction);
+    double sn = sin(z), cs = cos(z);
+    for (i = first; i <= last; ++i) {
+      double x = i - fraction;
+      double arg = argStep * x;
+      double weight = (fabs(arg) < 1e-8 ? 1.0 : sn / arg) *
+                      kaiserWeight(fabs(x) * gridStep);
+      double nextSn = sn * sincCos + cs * sincSin;
+      sum += weight;
+      kernel->weights[i - first] = weight;
+      cs = cs * sincCos - sn * sincSin;
+      sn = nextSn;
+    }
+  } else {
+    double x = first - fraction;
+    double z = HANN_PI * cutoff * x;
+    double sn = sin(z), cs = cos(z);
+    double wn = sin(HANN_PI * x / radius), wc = cos(HANN_PI * x / radius);
+    for (i = first; i <= last; ++i) {
+      double arg = HANN_PI * cutoff * (i - fraction);
+      double weight = (fabs(arg) < 1e-8 ? 1.0 : sn / arg) * (0.5 + 0.5 * wc);
+      double nextSn = sn * sincCos + cs * sincSin;
+      double nextWn = wn * winCos + wc * winSin;
+      sum += weight;
+      kernel->weights[i - first] = weight;
+      cs = cs * sincCos - sn * sincSin;
+      sn = nextSn;
+      wc = wc * winCos - wn * winSin;
+      wn = nextWn;
+    }
+  }
+  kernel->sum = sum;
+  kernel->phase = phase;
+  kernel->valid = 1;
+}
+
+static void applyCenteredKernel(sonicStream stream, int position,
+                                const struct centeredKernel *kernel, sonicSample *out) {
+  int channels = stream->numChannels;
+  int first = kernel->first < -position ? -position : kernel->first;
+  int end = stream->numPitchSamples - position - 1;
+  int last = kernel->last < end ? kernel->last : end;
+  int i, j;
+  /* On the common mono/stereo paths keep independent accumulators in
+     registers. The tap order and final division remain unchanged. */
+  if (channels == 1) {
+    double a = 0.0;
+    for (i = first; i <= last; ++i) {
+      a += (double)stream->pitchBuffer[position + i] * kernel->weights[i - kernel->first];
+    }
+    out[0] = (sonicSample)(a / kernel->sum);
+  } else if (channels == 2) {
+    double a = 0.0, b = 0.0;
+    for (i = first; i <= last; ++i) {
+      const sonicSample *in = stream->pitchBuffer + (position + i) * 2;
+      double weight = kernel->weights[i - kernel->first];
+      a += (double)in[0] * weight;
+      b += (double)in[1] * weight;
+    }
+    out[0] = (sonicSample)(a / kernel->sum);
+    out[1] = (sonicSample)(b / kernel->sum);
+  } else {
+    double accum[SONIC_MAX_CHANNELS];
+    for (j = 0; j < channels; ++j) accum[j] = 0.0;
+    for (i = first; i <= last; ++i) {
+      const sonicSample *in = stream->pitchBuffer + (position + i) * channels;
+      double weight = kernel->weights[i - kernel->first];
+      for (j = 0; j < channels; ++j) accum[j] += (double)in[j] * weight;
+    }
+    for (j = 0; j < channels; ++j) out[j] = (sonicSample)(accum[j] / kernel->sum);
+  }
+}
+#endif
+
 /* The logical cursor starts at the first real input frame, not the center
    of a forward-only buffer. History is excluded from pending duration.
    While streaming, only evaluate a frame after its future support exists.
    On flush, samples outside the available buffer are implicitly zero. */
-static int adjustRateCentered(sonicStream stream, double rate,
-                          int originalNumOutputSamples) {
+static int adjustRateCenteredCore(sonicStream stream, double rate,
+                              int originalNumOutputSamples
+#if SONIC_EXACT_FIR_CACHE
+                              , struct centeredKernel *cache
+#endif
+                              ) {
   double scale = rate > 1.0 ? rate : 1.0;
   int hq = stream->resamplerMode == SONIC_RESAMPLER_HQ;
   double radius = (hq ? HQ_RADIUS : HANN_RADIUS) * scale;
@@ -2105,6 +2257,17 @@ static int adjustRateCentered(sonicStream stream, double rate,
           frameSincCos = cos(HANN_PI * frameCutoff);
         }
       }
+#if SONIC_EXACT_FIR_CACHE
+      if (cache != NULL && frameCutoff == cutoff) {
+        uint64_t phase = stream->ratePhase;
+        struct centeredKernel *kernel = cache + ((phase & (RATE_PHASE_ONE / 2)) != 0);
+        if (!kernel->valid || kernel->phase != phase) {
+          buildCenteredKernel(kernel, hq, phase, fraction, radius, cutoff,
+                              sincSin, sincCos, winSin, winCos);
+        }
+        applyCenteredKernel(stream, position, kernel, out);
+      } else
+#endif
       if (hq) {
         hqInterpolate(stream, position, fraction, radius, frameCutoff,
                       frameSincSin, frameSincCos, out);
@@ -2124,6 +2287,42 @@ static int adjustRateCentered(sonicStream stream, double rate,
   removePitchSamples(stream, position - keep);
   stream->pitchHistory = keep;
   return 1;
+}
+
+#if SONIC_EXACT_FIR_CACHE
+/* Keep the bounded cache off the ordinary path's stack where supported. */
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int adjustRateCenteredCached(sonicStream stream, double rate, int originalNumOutputSamples) {
+  struct centeredKernel cache[2];
+  cache[0].valid = cache[1].valid = 0;
+  return adjustRateCenteredCore(stream, rate, originalNumOutputSamples, cache);
+}
+#endif
+
+static int adjustRateCentered(sonicStream stream, double rate, int originalNumOutputSamples) {
+#if SONIC_EXACT_FIR_CACHE
+  double scale = rate > 1.0 ? rate : 1.0;
+  double radius = (stream->resamplerMode == SONIC_RESAMPLER_HQ ? HQ_RADIUS : HANN_RADIUS) * scale;
+  double pending = (double)stream->numPitchSamples - stream->pitchHistory +
+                   stream->numOutputSamples - originalNumOutputSamples;
+  double scaledStep = rate * (double)RATE_PHASE_ONE;
+  /* Integer/half-integer fractional steps have one/two exact phases.
+     Require enough available centers to amortize creating the bank. */
+  if (radius <= (FIR_CACHE_MAX_TAPS - 1) / 2 &&
+      pending - (stream->flushing ? 0 : ceil(radius)) >= 8.0 * scale &&
+      scaledStep >= 1.0 && scaledStep < (double)(UINT64_MAX - RATE_PHASE_ONE)) {
+    uint64_t step = (uint64_t)(scaledStep + 0.5);
+    if ((step & (RATE_PHASE_ONE / 2 - 1)) == 0)
+      return adjustRateCenteredCached(stream, rate, originalNumOutputSamples);
+  }
+  return adjustRateCenteredCore(stream, rate, originalNumOutputSamples, NULL);
+#else
+  return adjustRateCenteredCore(stream, rate, originalNumOutputSamples);
+#endif
 }
 
 /* Skip over a pitch period.  Return the number of output samples. */
